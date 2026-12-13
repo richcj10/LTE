@@ -49,10 +49,10 @@
 #define RXD2 17
 #define TXD2 16
 
-/** UART rate used with the modem (SIM7070 factory default).  The probe also
+/** UART rate used with the modem.  The probe also
  *  tries CELL_BAUD_ALT and moves a modem found there back to CELL_BAUD. */
-#define CELL_BAUD     115200UL
-#define CELL_BAUD_ALT 230400UL
+#define CELL_BAUD     921600UL
+#define CELL_BAUD_ALT 115200UL
 
 /* Set to 1 to log every AT command sent and every response received. */
 #define CELL_AT_VERBOSE 0
@@ -1762,7 +1762,7 @@ void CellTaskStart() {
   _mutex    = xSemaphoreCreateMutex();
   _jobQueue = xQueueCreate(JOB_QUEUE_LEN, sizeof(CellJob));
   modemPinsIdle();
-  Serial1.setRxBufferSize(1024);
+  Serial1.setRxBufferSize(4096);  /* 921600 baud fills 1 KB in ~11 ms */
   Serial1.begin(CELL_BAUD, SERIAL_8N1, RXD2, TXD2);
   _baud = CELL_BAUD;
   extern String GetUniqueName();
