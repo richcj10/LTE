@@ -3,14 +3,16 @@
  * @brief Config facade — loads all structs from FileSystem and exposes typed accessors.
  *
  * All config structs live here as module-level variables.  FSInterface.h
- * functions are the only public interface; the structs are not exported.
+ * functions are the public interface; wfconfig and mqconfig are the
+ * exception: Webportal.cpp's POST /config/wifi and /config/mqtt handlers
+ * edit them in place via extern, so they must not be static.
  */
 #include "FSInterface.h"
 #include "FileSystem.h"
 #include "Arduino.h"
 
-static WiFiConfig     wfconfig;
-static MQTTConfig     mqconfig;
+WiFiConfig            wfconfig;
+MQTTConfig            mqconfig;
 static SystemConfig   sysconfig;
 static PushoverConfig pvconfig;
 static CellularConfig cellconfig;

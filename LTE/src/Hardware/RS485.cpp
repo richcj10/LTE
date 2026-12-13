@@ -4,6 +4,8 @@
  *
  * Slave address and RE/DE pin are injected at compile time via build flags:
  *   -DMBBP_SLAVE_ADDR=20  -DMBBP_DIR_PIN=4
+ * -DMBBP_DISABLE_EEPROM keeps the library off EEPROM, so the address is always
+ * MBBP_SLAVE_ADDR (a master-written address lasts until reset).
  */
 #include "RS485.h"
 #include "Log.h"

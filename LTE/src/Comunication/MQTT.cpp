@@ -37,7 +37,7 @@ static char _haDevJson[180] = "";
 
 static WiFiClient    wclient;
 static PubSubClient  client(wclient);
-static StaticJsonDocument<200> jsonmqttRx;
+static JsonDocument jsonmqttRx;
 
 /**
  * @brief Publish a retained HA sensor discovery config.

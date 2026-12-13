@@ -159,7 +159,7 @@ char FileSystemInit(struct WiFiConfig* WFC, struct MQTTConfig* MQC, struct Syste
 void SystemloadConfiguration(struct SystemConfig* SC) {
   if (!LittleFS.exists(Systemfilename)) return;
   File file = LittleFS.open(Systemfilename);
-  StaticJsonDocument<64> doc;
+  JsonDocument doc;
   if (deserializeJson(doc, file) == DeserializationError::Ok)
     SC->rs485Mode = doc["rs485"] | false;
   file.close();
@@ -170,7 +170,7 @@ void SystemsaveConfiguration(struct SystemConfig* SC) {
   LittleFS.remove(Systemfilename);
   File file = LittleFS.open(Systemfilename, "w");
   if (file) {
-    StaticJsonDocument<64> doc;
+    JsonDocument doc;
     doc["rs485"] = SC->rs485Mode;
     serializeJson(doc, file);
     file.close();
@@ -182,7 +182,7 @@ void SystemsaveConfiguration(struct SystemConfig* SC) {
 /** @brief Load WiFi config from JSON file; reboots on parse error. */
 void WifiloadConfiguration(struct WiFiConfig* WFC) {
   File file = LittleFS.open(WiFifilename);
-  StaticJsonDocument<512> doc;
+  JsonDocument doc;
   DeserializationError error = deserializeJson(doc, file);
   if (error) {
     LittleFS.remove(WiFifilename);
@@ -210,7 +210,7 @@ void WifisaveConfiguration(struct WiFiConfig* WFC) {
   DefaultsLoaded = 1;
   File file = LittleFS.open(WiFifilename, "w");
   if (file) {
-    StaticJsonDocument<512> doc;
+    JsonDocument doc;
     doc["WIFIMode"]      = WFC->WIFIMode;
     doc["SSID"]          = WFC->SSID;
     doc["SSIDLN"]        = WFC->SSIDLN;
@@ -250,7 +250,7 @@ void WifiComfig(struct WiFiConfig* WFC) {
 /** @brief Load MQTT config from JSON file; reboots on parse error. */
 void MqttloadConfiguration(struct MQTTConfig* MQC) {
   File file = LittleFS.open(MQTTfilename);
-  StaticJsonDocument<512> doc;
+  JsonDocument doc;
   DeserializationError error = deserializeJson(doc, file);
   if (error) {
     Log(ERROR, "MQTT config read error — resetting to defaults\n");
@@ -273,7 +273,7 @@ void MqttsaveConfiguration(struct MQTTConfig* MQC) {
   LittleFS.remove(MQTTfilename);
   File file = LittleFS.open(MQTTfilename, "w");
   if (file) {
-    StaticJsonDocument<512> doc;
+    JsonDocument doc;
     doc["MQTTEnabble"]    = MQC->MQTTEnabble;
     doc["MQTTIP"]         = MQC->MQTTIP;
     doc["MQTTPort"]       = MQC->MQTTPort;
@@ -318,7 +318,7 @@ void PushoverComfig(struct PushoverConfig* PVC) {
 /** @brief Load Pushover credentials from LittleFS JSON. */
 void PushoverloadConfiguration(struct PushoverConfig* PVC) {
   File file = LittleFS.open(Pushoverfilename);
-  StaticJsonDocument<256> doc;
+  JsonDocument doc;
   if (deserializeJson(doc, file) == DeserializationError::Ok) {
     PVC->enabled = doc["enabled"] | PVC->enabled;
     strlcpy(PVC->token,   doc["token"]   | PVC->token,   sizeof(PVC->token));
@@ -332,7 +332,7 @@ void PushoversaveConfiguration(struct PushoverConfig* PVC) {
   LittleFS.remove(Pushoverfilename);
   File file = LittleFS.open(Pushoverfilename, "w");
   if (file) {
-    StaticJsonDocument<256> doc;
+    JsonDocument doc;
     doc["enabled"] = PVC->enabled;
     doc["token"]   = PVC->token;
     doc["userKey"] = PVC->userKey;
@@ -356,7 +356,7 @@ void CellularComfig(struct CellularConfig* CC) {
 /** @brief Load cellular duty-cycle config from LittleFS JSON. */
 void CellularloadConfiguration(struct CellularConfig* CC) {
   File file = LittleFS.open(Cellularfilename);
-  StaticJsonDocument<64> doc;
+  JsonDocument doc;
   if (deserializeJson(doc, file) == DeserializationError::Ok)
     CC->heartbeatMins = doc["heartbeatMins"] | 10;
   file.close();
@@ -367,7 +367,7 @@ void CellularsaveConfiguration(struct CellularConfig* CC) {
   LittleFS.remove(Cellularfilename);
   File file = LittleFS.open(Cellularfilename, "w");
   if (file) {
-    StaticJsonDocument<64> doc;
+    JsonDocument doc;
     doc["heartbeatMins"] = CC->heartbeatMins;
     if (serializeJson(doc, file) == 0)
       Log(ERROR, "Failed to write Cellular config file\n");

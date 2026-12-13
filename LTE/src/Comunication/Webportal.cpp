@@ -58,7 +58,7 @@ static void wsSend(JsonDocument& doc) {
  */
 char WebLogSend(String msg) {
     if (!wsconnected) return 0;
-    StaticJsonDocument<256> doc;
+    JsonDocument doc;
     doc["Type"] = 10;
     doc["LOG"]  = msg;
     wsSend(doc);
@@ -75,7 +75,7 @@ static void onWsEvent(AsyncWebSocket* srv, AsyncWebSocketClient* client,
     if (type == WS_EVT_CONNECT) {
         wsconnected = true;
         firstUpdate  = true;
-        StaticJsonDocument<256> doc;
+        JsonDocument doc;
         doc["Type"] = 0;
         doc["SSID"] = GetSSID();
         doc["IP"]   = GetIP();
@@ -105,7 +105,7 @@ static void sendJson(AsyncWebServerRequest* req, JsonDocument& doc) {
 
 /** @brief GET /api/status — device summary (name, IP, WiFi/cell/GPS, battery). */
 static void handleApiStatus(AsyncWebServerRequest* req) {
-    StaticJsonDocument<384> doc;
+    JsonDocument doc;
     doc["name"]   = GetUniqueName();
     doc["ip"]     = GetIP();
     doc["mac"]    = GetMAC();
@@ -123,7 +123,7 @@ static void handleApiStatus(AsyncWebServerRequest* req) {
 
 /** @brief GET /api/cellular — LTE modem status, RSSI, SIM, state. */
 static void handleApiCellular(AsyncWebServerRequest* req) {
-    StaticJsonDocument<256> doc;
+    JsonDocument doc;
     doc["status"]    = CellStatString();
     doc["state"]     = CellStateStr();
     doc["network"]   = CellNetworkString();
@@ -137,7 +137,7 @@ static void handleApiCellular(AsyncWebServerRequest* req) {
 
 /** @brief GET /api/gps — GPS fix status and position. */
 static void handleApiGPS(AsyncWebServerRequest* req) {
-    StaticJsonDocument<256> doc;
+    JsonDocument doc;
     bool fix = GPShasFix();
     doc["fix"]     = fix;
     doc["enabled"] = GPSisEnabled();
@@ -154,7 +154,7 @@ static void handleApiGPS(AsyncWebServerRequest* req) {
  * @param data Request body JSON: @c {"enable": true|false}.
  */
 static void handleApiGPSEnable(AsyncWebServerRequest* req, uint8_t* data, size_t len, size_t, size_t) {
-    StaticJsonDocument<64> body;
+    JsonDocument body;
     if (deserializeJson(body, data, len) == DeserializationError::Ok)
         GPSenable(body["enable"] | false);
     req->send(200, "application/json", "{\"ok\":true}");
@@ -162,7 +162,7 @@ static void handleApiGPSEnable(AsyncWebServerRequest* req, uint8_t* data, size_t
 
 /** @brief GET /api/battery — voltage, SoC, charge rate, power mode, alert. */
 static void handleApiBattery(AsyncWebServerRequest* req) {
-    StaticJsonDocument<128> doc;
+    JsonDocument doc;
     doc["soc"]   = GetCellSoC();
     doc["volt"]  = GetCellV();
     doc["rate"]  = GetCellRate();
@@ -173,7 +173,7 @@ static void handleApiBattery(AsyncWebServerRequest* req) {
 
 /** @brief GET /api/rs485 — Modbus slave ID, message count, RS-485 mode flag. */
 static void handleApiRS485(AsyncWebServerRequest* req) {
-    StaticJsonDocument<96> doc;
+    JsonDocument doc;
     doc["slaveId"]    = RS485slaveId();
     doc["errorCount"] = 0;
     doc["msgCount"]   = RS485getMsgCount();
@@ -191,7 +191,7 @@ static void handleApiRS485Events(AsyncWebServerRequest* req) {
  * @param data Request body JSON: @c {"enable": true|false}.
  */
 static void handleApiRS485Mode(AsyncWebServerRequest* req, uint8_t* data, size_t len, size_t, size_t) {
-    StaticJsonDocument<64> body;
+    JsonDocument body;
     if (deserializeJson(body, data, len) == DeserializationError::Ok)
         SetRS485Mode(body["enable"] | false);
     req->send(200, "application/json", "{\"ok\":true}");
@@ -204,7 +204,7 @@ static void handleApiRS485Mode(AsyncWebServerRequest* req, uint8_t* data, size_t
  * @param data Request body JSON: @c {"enable": true|false}.
  */
 static void handleApiDebugSerial(AsyncWebServerRequest* req, uint8_t* data, size_t len, size_t, size_t) {
-    StaticJsonDocument<64> body;
+    JsonDocument body;
     if (deserializeJson(body, data, len) == DeserializationError::Ok)
         SetSerialLog(body["enable"] | false);
     req->send(200, "application/json", "{\"ok\":true}");
@@ -221,7 +221,7 @@ static void handleApiReboot(AsyncWebServerRequest* req) {
 
 /** @brief GET /config/pushover — return current Pushover credentials. */
 static void handleGetPushover(AsyncWebServerRequest* req) {
-    StaticJsonDocument<256> doc;
+    JsonDocument doc;
     doc["enabled"] = (GetPushoverEnabled() == 1);
     doc["token"]   = GetPushoverToken();
     doc["userKey"] = GetPushoverUserKey();
@@ -233,7 +233,7 @@ static void handleGetPushover(AsyncWebServerRequest* req) {
  * @param data Request body JSON: @c {"enabled", "token", "userKey"}.
  */
 static void handlePostPushover(AsyncWebServerRequest* req, uint8_t* data, size_t len, size_t, size_t) {
-    StaticJsonDocument<256> body;
+    JsonDocument body;
     if (deserializeJson(body, data, len) != DeserializationError::Ok) {
         req->send(400, "application/json", "{\"ok\":false,\"err\":\"bad JSON\"}");
         return;
@@ -258,7 +258,7 @@ static void handleTestPushover(AsyncWebServerRequest* req) {
 
 /** @brief GET /config/cellular — return current heartbeat interval in minutes. */
 static void handleGetCellConfig(AsyncWebServerRequest* req) {
-    StaticJsonDocument<64> doc;
+    JsonDocument doc;
     doc["heartbeatMins"] = GetHeartbeatMins();
     sendJson(req, doc);
 }
@@ -268,7 +268,7 @@ static void handleGetCellConfig(AsyncWebServerRequest* req) {
  * @param data Request body JSON: @c {"heartbeatMins": <uint>}.
  */
 static void handlePostCellConfig(AsyncWebServerRequest* req, uint8_t* data, size_t len, size_t, size_t) {
-    StaticJsonDocument<64> body;
+    JsonDocument body;
     if (deserializeJson(body, data, len) != DeserializationError::Ok) {
         req->send(400, "application/json", "{\"ok\":false,\"err\":\"bad JSON\"}");
         return;
@@ -284,7 +284,7 @@ static void handleApiPushoverStatus(AsyncWebServerRequest* req) {
     char title[48], status[40];
     bool ok = false;
     CellLastPushover(title, &ok, status);
-    StaticJsonDocument<160> doc;
+    JsonDocument doc;
     doc["title"]  = title;
     doc["ok"]     = ok;
     doc["status"] = status;
@@ -295,7 +295,7 @@ static void handleApiPushoverStatus(AsyncWebServerRequest* req) {
 
 /** @brief GET /config/wifi — return current WiFi SSID and hostname. */
 static void handleGetWifi(AsyncWebServerRequest* req) {
-    StaticJsonDocument<256> doc;
+    JsonDocument doc;
     doc["ssid"] = GetSSID();
     doc["host"] = GetHostName();
     doc["dhcp"] = true;
@@ -310,7 +310,7 @@ static void handleGetWifi(AsyncWebServerRequest* req) {
  * @param data Request body JSON: @c {"ssid", "pass", "host", "dhcp"}.
  */
 static void handlePostWifi(AsyncWebServerRequest* req, uint8_t* data, size_t len, size_t, size_t) {
-    StaticJsonDocument<256> body;
+    JsonDocument body;
     if (deserializeJson(body, data, len) != DeserializationError::Ok) {
         req->send(400, "application/json", "{\"ok\":false,\"err\":\"bad JSON\"}");
         return;
@@ -334,7 +334,7 @@ static void handlePostWifi(AsyncWebServerRequest* req, uint8_t* data, size_t len
 
 /** @brief GET /config/mqtt — return current MQTT broker settings. */
 static void handleGetMqtt(AsyncWebServerRequest* req) {
-    StaticJsonDocument<128> doc;
+    JsonDocument doc;
     doc["enabled"] = (GetMQTTEnabled() == 1);
     doc["ip"]      = GetMQTTIP();
     doc["port"]    = GetMQTTPort();
@@ -347,7 +347,7 @@ static void handleGetMqtt(AsyncWebServerRequest* req) {
  * @param data Request body JSON: @c {"enabled", "ip", "port", "user", "pass"}.
  */
 static void handlePostMqtt(AsyncWebServerRequest* req, uint8_t* data, size_t len, size_t, size_t) {
-    StaticJsonDocument<256> body;
+    JsonDocument body;
     if (deserializeJson(body, data, len) != DeserializationError::Ok) {
         req->send(400, "application/json", "{\"ok\":false,\"err\":\"bad JSON\"}");
         return;

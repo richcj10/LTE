@@ -4,21 +4,34 @@
  *
  * Architecture overview:
  *  - cellTask_full() runs pinned to Core 0 and drives the CS_* state machine.
- *  - All AT I/O goes through four helpers (atFlush, atCmd, atCapture, atWaitURC)
- *    that operate directly on Serial1 (115200/230400 baud, RX=GPIO17, TX=GPIO16).
+ *  - All AT I/O goes through a small line-aware layer on Serial1
+ *    (RX=GPIO17, TX=GPIO16): atSend / atWaitFinal / atCmd / atWaitURC /
+ *    atWaitPrompt.  A command only counts as finished when a complete final
+ *    result line (OK, ERROR, +CME ERROR: ..., +CMS ERROR: ...) has arrived,
+ *    and a URC only counts as received when its whole line has arrived.
  *  - Jobs (Pushover HTTPS, SMS) are queued from any task via Pushover() and
- *    SendTextMsg(); the cellular task drains the queue in CS_CONNECTED / CS_IDLE.
- *  - GPS is polled every 10 s while enabled; the modem stays on continuously
- *    while GPS is active.
- *  - The FONA library is used only for begin(), powerOn(), setNetworkSettings(),
- *    and getSIMCCID(); all data-path commands go directly to Serial1.
+ *    SendTextMsg() and delivered in order from CS_IDLE.  A job that fails for a
+ *    transient reason goes back to the head of the queue (up to JOB_MAX_TRIES,
+ *    with growing back-off) and the data link is repaired before the retry.
+ *  - Duty-cycle mode (GPS off): the modem is powered down between heartbeats
+ *    and woken on demand when a job is queued.  Always-on mode (GPS on): the
+ *    modem and PDP bearer stay up; registration and the bearer are checked
+ *    every BEARER_CHECK_MS and repaired in place when they drop.
+ *  - Heartbeats run on their own schedule (hbDueAt()): waking the modem for a
+ *    queued job does not send an extra heartbeat, and a failed heartbeat is
+ *    retried with back-off instead of waiting a whole period.
+ *  - The FONA library is used only for begin(), powerOn() and
+ *    setNetworkSettings(); every other command goes directly to Serial1.
  *
  * Hard-won lessons encoded here (see CLAUDE.md for details):
  *  - Modem clock is 1980 on boot — TLS fails until clockInit() runs.
  *  - AT+SHSSL=1 errors without the second argument: must be AT+SHSSL=1,"".
  *  - AT+SHDISC before AT+SHREAD causes "operation not allowed".
+ *  - AT+SHPARA values are limited to 64 bytes: the POST body goes in AT+SHBOD.
  *  - AT+CREG? is GSM-only — use AT+CEREG? for LTE registration status.
  *  - CSQ rssi=99 means "not detectable"; do not attempt bearer with rssi=99.
+ *  - pinMode(OUTPUT) drives a pin LOW: PWRKEY is set HIGH (released) at once,
+ *    otherwise the modem sees a held power key.
  */
 
 #include <SIM7000.h>
@@ -36,8 +49,26 @@
 #define RXD2 17
 #define TXD2 16
 
-/* Set to 1 to log every AT command sent and every raw byte received. */
+/** UART rate used with the modem (SIM7070 factory default).  The probe also
+ *  tries CELL_BAUD_ALT and moves a modem found there back to CELL_BAUD. */
+#define CELL_BAUD     115200UL
+#define CELL_BAUD_ALT 230400UL
+
+/* Set to 1 to log every AT command sent and every response received. */
 #define CELL_AT_VERBOSE 0
+
+/* ── Timing ────────────────────────────────────────────────────────────── */
+
+#define BEARER_CHECK_MS  60000UL                 /**< Always-on: registration + bearer check period */
+#define GPS_POLL_MS      10000UL                 /**< Always-on: AT+CGNSINF poll period */
+#define CSQ_POLL_MS      15000UL                 /**< Always-on: AT+CSQ poll period */
+#define GPS_RETRY_MS     30000UL                 /**< Retry delay after AT+CGNSPWR=1 fails */
+#define HB_RETRY_MS      (5UL * 60UL * 1000UL)   /**< First retry after a failed heartbeat (doubles, capped at the period) */
+#define JOB_RETRY_MS     (2UL * 60UL * 1000UL)   /**< First held retry of a failing job (doubles) */
+#define JOB_RETRY_MAX_MS (15UL * 60UL * 1000UL)  /**< Longest hold between job retries */
+#define FAIL_SLEEP_MS    (30UL * 60UL * 1000UL)  /**< Modem-off pause after 6 consecutive failures */
+#define REG_TIMEOUT_MS   (180UL * 1000UL)        /**< Longest wait for LTE registration */
+#define LINK_FAIL_LIMIT  3                       /**< In-place repairs without a delivery before a modem restart */
 
 static Adafruit_FONA_LTE fona;
 
@@ -45,19 +76,19 @@ static Adafruit_FONA_LTE fona;
 
 /** @brief Cellular task state identifiers. */
 enum CellState : uint8_t {
-  CS_BOOT,        /**< Power-on or RST cycle */
+  CS_BOOT,        /**< Find the modem (probe both baud rates), power it on if needed */
   CS_INIT,        /**< fona.begin() + LTE-mode configuration */
-  CS_SET_APN,     /**< Set APN, read CCID, start operator search */
+  CS_SET_APN,     /**< Wait for SIM, set APN, read CCID, start operator search */
   CS_WAIT_REG,    /**< Poll CEREG until registered */
   CS_ENABLE_GPRS, /**< clockInit() + bearerActivate() */
   CS_CHECK_SIM,   /**< Log modem diagnostics */
   CS_CONNECTING,  /**< Verify bearer is active */
-  CS_CONNECTED,   /**< Drain initial queue + send startup heartbeat */
-  CS_IDLE,        /**< Always-on: drain queue, heartbeat timer, GPS polling */
+  CS_CONNECTED,   /**< Reset failure counters, enter CS_IDLE */
+  CS_IDLE,        /**< Deliver jobs + heartbeat; always-on housekeeping when GPS is wanted */
   CS_POWER_DOWN,  /**< Graceful modem shutdown (duty-cycle mode) */
-  CS_SLEEP_WAIT,  /**< Sleep between duty-cycle wakes */
+  CS_SLEEP_WAIT,  /**< Modem off until the next heartbeat, a queued job or a GPS request */
   CS_WATCHDOG,    /**< Watchdog-triggered recovery (falls through to CS_ERROR) */
-  CS_ERROR        /**< Error recovery with PWRKEY hard-reset at attempt 3 */
+  CS_ERROR        /**< Restart the modem with growing force; pause after 6 failures */
 };
 
 /* ── Job queue ─────────────────────────────────────────────────────────── */
@@ -65,40 +96,64 @@ enum CellState : uint8_t {
 #define JOB_PUSHOVER  1  /**< Pushover HTTPS notification job */
 #define JOB_SMS       2  /**< SMS message job */
 #define JOB_QUEUE_LEN 8  /**< Maximum pending jobs */
+#define JOB_MAX_TRIES 6  /**< Delivery passes (each with internal retries) before a job is dropped */
 
 /** @brief Cellular job descriptor. */
 struct CellJob {
   uint8_t type;
+  uint8_t tries;        /**< Failed delivery passes so far */
   char    title[48];    /**< Pushover: title string | SMS: destination number */
   char    message[128]; /**< Pushover: body string  | SMS: message text (≤160 chars) */
 };
 
-static QueueHandle_t     _jobQueue;
-static SemaphoreHandle_t _mutex;
+static QueueHandle_t     _jobQueue = nullptr;
+static SemaphoreHandle_t _mutex    = nullptr;
 
 /* ── Shared state (volatile where read from other tasks) ───────────────── */
 
-static bool             _radioRestarted = false;
-static bool             _firstConnect   = true;
-static volatile bool    _wakeRequested  = false;
-static char             _deviceName[24] = "LTE-Device";
-static volatile bool    _lteOn          = false;
-static volatile uint32_t _nextHbSecs    = 0;
-static volatile bool    _lteConnected   = false;
-static volatile int8_t  _rssi           = 0;
-static volatile uint8_t _lteStatus      = 0;
-static char             _statusStr[24]  = "Offline";
-static char             _simCCID[21]    = "\xe2\x80\x94";  /* em-dash until read */
+static volatile bool     _wakeRequested  = false;
+static volatile uint32_t _jobSeq         = 0;     /**< Bumped by every enqueue; lets CS_POWER_DOWN spot late jobs */
+static uint32_t          _jobHoldUntil   = 0;     /**< A requeued job is not retried before this time... */
+static uint32_t          _jobHoldSeq     = 0;     /**< ...unless a new job arrives (_jobSeq moves on) */
+static char              _deviceName[24] = "LTE-Device";
+static volatile bool     _lteOn          = false;
+static volatile bool     _lteConnected   = false;
+static volatile int8_t   _rssi           = 0;
+static volatile uint32_t _nextHbSecs     = 0;
+static char              _statusStr[24]  = "Offline";
+static char              _simCCID[21]    = "\xe2\x80\x94";  /* em-dash until read */
 
 static char _lastPovrTitle[48]  = "\xe2\x80\x94";
 static bool _lastPovrOk         = false;
 static char _lastPovrStatus[40] = "No result yet";
 
+/* Heartbeat schedule (cell task only) */
+static bool     _hbEverSent        = false;  /**< false until the first status message is settled: due at once */
+static uint32_t _hbLastMs          = 0;      /**< millis() of the last settled status message */
+static bool     _hbRetryPending    = false;
+static uint32_t _hbRetryAt         = 0;
+static uint8_t  _hbFails           = 0;
+static bool     _bootNotifyPending = true;   /**< First status message is titled as the boot notice */
+
+/* Modem power / link bookkeeping (cell task only) */
+static uint32_t _baud           = CELL_BAUD;
+static bool     _modemKnownOff  = false;  /**< AT+CPOWD confirmed: skip the RST pulse on next boot */
+static uint8_t  _restartLevel   = 0;      /**< Set by CS_ERROR: 0 none, 1 soft (CFUN=1,1), 2 power cycle */
+static bool     _modeWritten    = false;  /**< CNMP/CMNB written this boot (prevents a restart loop) */
+static bool     _failSleep      = false;  /**< CS_SLEEP_WAIT is a failure pause, not a duty-cycle sleep */
+static uint32_t _failSleepUntil = 0;
+static uint8_t  _linkFailStreak = 0;      /**< Consecutive in-place repairs without a successful delivery */
+static bool     _useShbod       = true;   /**< Send the POST body with AT+SHBOD (else AT+SHPARA) */
+static uint8_t  _shbodRejects   = 0;
+
 /* ── GPS ───────────────────────────────────────────────────────────────── */
 
-static volatile bool  _gpsEnabled       = false;
+static volatile bool  _gpsEnabled       = false;  /**< Receiver is (logically) on */
 static volatile bool  _gpsEnableRequest = false;
 static volatile bool  _gpsEnableValue   = false;
+static bool           _gpsWanted        = false;  /**< User wants GPS: keeps the modem in always-on mode */
+static bool           _gpsSuspended     = false;  /**< Receiver paused while a data job runs */
+static uint32_t       _gpsRetryAt       = 0;
 static volatile bool  _gpsFix           = false;
 static volatile float _gpsLat           = 0.0f;
 static volatile float _gpsLon           = 0.0f;
@@ -108,14 +163,19 @@ static volatile float _gpsAlt           = 0.0f;
 
 /* ── Helpers ───────────────────────────────────────────────────────────── */
 
+/** @return @c true once millis() has reached @p t (wrap-safe). */
+static inline bool timeReached(uint32_t t) { return (int32_t)(millis() - t) >= 0; }
+
+static inline uint32_t umin32(uint32_t a, uint32_t b) { return a < b ? a : b; }
+
 /**
- * @brief Sanitise a value string for use in AT+SHPARA.
+ * @brief Sanitise a value string for use in AT+SHPARA (fallback path only).
  *
  * Only encodes the three characters that would break the AT command line
  * or the quoted-string delimiter: LF → %0A, CR → %0D, " → %22.
  *
  * @param s Raw parameter value.
- * @return URL-partially-encoded string safe for AT+SHPARA.
+ * @return Partially URL-encoded string safe for AT+SHPARA.
  */
 static String shParamSanitize(const char* s) {
   String out;
@@ -127,6 +187,29 @@ static String shParamSanitize(const char* s) {
     else                 out += *s;
   }
   return out;
+}
+
+/**
+ * @brief Append "key=value" to an application/x-www-form-urlencoded body.
+ *
+ * Every byte outside the RFC 3986 unreserved set is percent-encoded, so
+ * '&', '=', '+', '%', quotes, newlines and UTF-8 all arrive intact.
+ */
+static void formAppend(String& out, const char* key, const char* val) {
+  static const char hex[] = "0123456789ABCDEF";
+  if (out.length()) out += '&';
+  out += key;
+  out += '=';
+  for (const unsigned char* p = (const unsigned char*)val; *p; p++) {
+    const unsigned char c = *p;
+    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+      out += (char)c;
+    } else {
+      out += '%';
+      out += hex[c >> 4];
+      out += hex[c & 0x0F];
+    }
+  }
 }
 
 /**
@@ -155,156 +238,180 @@ static void updateRSSI(uint8_t n) {
   /* n==99 (not detectable): leave _rssi at its last known value */
 }
 
-/**
- * @brief Query AT+CEREG? and return the EPS registration status value.
- *
- * Bypasses the FONA library to avoid its sendParseReply mutex.
- * Returns 0 on parse failure.
- *
- * @return EPS stat: 1 = home, 5 = roaming, 0/2/3/4 = not registered.
- */
-static uint8_t getEPSReg() {
-  while (Serial1.available()) Serial1.read();
-  Serial1.println("AT+CEREG?");
-  vTaskDelay(pdMS_TO_TICKS(400));
-  char buf[64] = {0};
-  size_t n = 0;
-  while (Serial1.available() && n < sizeof(buf) - 1)
-    buf[n++] = (char)Serial1.read();
-  char* p = strstr(buf, "+CEREG:");
-  if (!p) return 0;
-  p += 7;
-  while (*p == ' ') p++;
-  char* comma = strchr(p, ',');
-  if (comma) p = comma + 1;
-  return (uint8_t)atoi(p);
-}
-
 /* ── Raw AT command infrastructure ────────────────────────────────────── */
 
-#define AT_RX_SIZE 512
-static char _atRxBuf[AT_RX_SIZE];
+#define AT_RX_SIZE 768
+static char     _atRxBuf[AT_RX_SIZE];
+static size_t   _atRxLen   = 0;
+static uint32_t _atRxTotal = 0;  /**< Bytes received since the last reset (not capped by the buffer) */
 
-/** @brief Discard all pending Serial1 bytes and wait 20 ms for the line to settle. */
+/** @brief Empty the receive buffer. */
+static void atRxReset() {
+  _atRxLen   = 0;
+  _atRxTotal = 0;
+  _atRxBuf[0] = '\0';
+}
+
+/**
+ * @brief Append pending Serial1 bytes to _atRxBuf.
+ *
+ * If the buffer fills, the oldest half is discarded so the newest bytes
+ * (where final result codes appear) are always kept.
+ */
+static void atRxPump() {
+  while (Serial1.available() > 0) {
+    int c = Serial1.read();
+    if (c < 0) break;
+    if (c == 0) c = ' ';  /* keep the buffer a valid C string */
+    if (_atRxLen >= AT_RX_SIZE - 1) {
+      const size_t keep = AT_RX_SIZE / 2;
+      memmove(_atRxBuf, _atRxBuf + (_atRxLen - keep), keep);
+      _atRxLen = keep;
+    }
+    _atRxBuf[_atRxLen++] = (char)c;
+    _atRxTotal++;
+  }
+  _atRxBuf[_atRxLen] = '\0';
+}
+
+/** @brief Discard pending Serial1 bytes (stale responses / URCs) and reset the buffer. */
 static void atFlush() {
-  while (Serial1.available()) Serial1.read();
+  while (Serial1.available() > 0) Serial1.read();
   vTaskDelay(pdMS_TO_TICKS(20));
+  while (Serial1.available() > 0) Serial1.read();
+  atRxReset();
 }
 
 /**
- * @brief Send an AT command and wait for an expected response substring.
+ * @brief Look for a complete final result code in @p b.
  *
- * Flushes Serial1 before sending.  Returns @c true as soon as @p expect is
- * found in the accumulated response.  Returns @c false on ERROR or timeout.
+ * Matches whole lines only, so text that merely contains "OK" or "ERROR"
+ * (an echoed command, a message body) is never mistaken for a result.
  *
- * @param cmd       AT command string (without \\r\\n).
- * @param expect    Substring to wait for, or @c nullptr to wait for timeout.
- * @param timeoutMs Maximum wait time in milliseconds.
- * @return @c true if @p expect was found; @c false on ERROR or timeout.
+ * @return 1 for OK, -1 for ERROR / +CME ERROR / +CMS ERROR, 0 if none yet.
  */
-static bool atCmd(const char* cmd, const char* expect, uint32_t timeoutMs) {
+static int atFinal(const char* b) {
+  if (strncmp(b, "OK\r\n", 4) == 0 || strstr(b, "\nOK\r\n")) return 1;
+  if (strncmp(b, "ERROR\r\n", 7) == 0 || strstr(b, "\nERROR\r\n")) return -1;
+  const char* e = strstr(b, "+CME ERROR");
+  if (!e) e = strstr(b, "+CMS ERROR");
+  if (e && strstr(e, "\r\n")) return -1;
+  return 0;
+}
+
+/**
+ * @brief Return the receive buffer as one printable line (for logging).
+ *
+ * CR/LF runs become single spaces and a trailing " OK" is dropped.
+ * Returns a static buffer: use once per Log() call.
+ */
+static const char* atResp() {
+  static char out[160];
+  size_t j = 0;
+  for (size_t i = 0; _atRxBuf[i] && j < sizeof(out) - 1; i++) {
+    const char c = _atRxBuf[i];
+    if (c == '\r' || c == '\n') {
+      if (j && out[j - 1] != ' ') out[j++] = ' ';
+    } else if (c >= 0x20 && c < 0x7F) {
+      out[j++] = c;
+    }
+  }
+  while (j && out[j - 1] == ' ') j--;
+  if (j >= 3 && strncmp(out + j - 3, " OK", 3) == 0) j -= 3;
+  out[j] = '\0';
+  return j ? out : "(no response)";
+}
+
+/**
+ * @brief Flush stale input, then send one AT command line.
+ * @param cmd AT command string (without \\r\\n).
+ */
+static void atSend(const char* cmd) {
   atFlush();
+#if CELL_AT_VERBOSE
+  Log(LOG, "AT>> %s\n", cmd);
+#endif
   Serial1.print(cmd);
   Serial1.print("\r\n");
-  _atRxBuf[0] = '\0';
-  size_t n = 0;
-  uint32_t t0 = millis();
-  while (millis() - t0 < timeoutMs) {
-    while (Serial1.available() && n < AT_RX_SIZE - 1)
-      _atRxBuf[n++] = (char)Serial1.read();
-    _atRxBuf[n] = '\0';
-    if (expect && strstr(_atRxBuf, expect)) {
-#if CELL_AT_VERBOSE
-      Log(LOG, "[%s] << %s\n", cmd, _atRxBuf);
-#endif
-      return true;
-    }
-    if (strstr(_atRxBuf, "ERROR")) {
-#if CELL_AT_VERBOSE
-      Log(LOG, "[%s] << %s\n", cmd, _atRxBuf);
-#endif
-      return false;
-    }
-    vTaskDelay(pdMS_TO_TICKS(10));
-  }
-#if CELL_AT_VERBOSE
-  Log(LOG, "[%s] << TIMEOUT (%s)\n", cmd, _atRxBuf);
-#endif
-  return false;
 }
 
 /**
- * @brief Send an AT command and fill _atRxBuf until OK/ERROR or timeout.
+ * @brief Wait for the final result code of the command just sent.
+ * @param timeoutMs Maximum wait time in milliseconds.
+ * @return 1 = OK, -1 = error, 0 = timeout.  _atRxBuf holds the response.
+ */
+static int atWaitFinal(uint32_t timeoutMs) {
+  const uint32_t t0 = millis();
+  int r;
+  for (;;) {
+    atRxPump();
+    r = atFinal(_atRxBuf);
+    if (r != 0 || millis() - t0 >= timeoutMs) break;
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+#if CELL_AT_VERBOSE
+  Log(LOG, "AT<< %s%s\n", atResp(), r == 0 ? " [TIMEOUT]" : "");
+#endif
+  return r;
+}
+
+/**
+ * @brief Send an AT command and wait for its final result code.
  *
- * Flushes Serial1 before sending.  _atRxBuf is populated with the full
- * response including the command echo and OK/ERROR terminator.
+ * On return _atRxBuf holds the complete response for parsing.
  *
  * @param cmd       AT command string (without \\r\\n).
  * @param timeoutMs Maximum wait time in milliseconds.
- * @return @c true if any bytes were received within the timeout.
+ * @return @c true on OK; @c false on ERROR or timeout.
  */
-static bool atCapture(const char* cmd, uint32_t timeoutMs) {
-  atFlush();
-  Serial1.print(cmd);
-  Serial1.print("\r\n");
-  _atRxBuf[0] = '\0';
-  size_t n = 0;
-  uint32_t t0 = millis();
-  while (millis() - t0 < timeoutMs) {
-    while (Serial1.available() && n < AT_RX_SIZE - 1)
-      _atRxBuf[n++] = (char)Serial1.read();
-    _atRxBuf[n] = '\0';
-    if (strstr(_atRxBuf, "OK") || strstr(_atRxBuf, "ERROR")) {
-#if CELL_AT_VERBOSE
-      Log(LOG, "[%s] << %s\n", cmd, _atRxBuf);
-#endif
-      return true;
-    }
-    vTaskDelay(pdMS_TO_TICKS(10));
-  }
-#if CELL_AT_VERBOSE
-  if (n > 0) Log(LOG, "[%s] << TIMEOUT (%s)\n", cmd, _atRxBuf);
-#endif
-  return n > 0;
+static bool atCmd(const char* cmd, uint32_t timeoutMs) {
+  atSend(cmd);
+  return atWaitFinal(timeoutMs) == 1;
 }
 
 /**
- * @brief Wait for an unsolicited result code (URC) without sending a command.
+ * @brief Wait for a complete URC line, without sending anything.
  *
- * Fills _atRxBuf.  Returns @c true when @p urc is found, @c false when
- * @p fail is found or the timeout expires.
+ * Does not clear the buffer, so a URC that arrived together with the
+ * command's OK is still found.  Call right after atSend().
  *
- * @param urc       URC prefix to wait for (may be @c nullptr to skip success check).
+ * @param urc       URC prefix to wait for.
  * @param fail      Failure string to watch for (may be @c nullptr).
  * @param timeoutMs Maximum wait time in milliseconds.
- * @return @c true if @p urc was received before @p fail or timeout.
+ * @return @c true if the whole @p urc line arrived before @p fail, an error
+ *         result or the timeout.
  */
 static bool atWaitURC(const char* urc, const char* fail, uint32_t timeoutMs) {
-  _atRxBuf[0] = '\0';
-  size_t n = 0;
-  uint32_t t0 = millis();
-  while (millis() - t0 < timeoutMs) {
-    while (Serial1.available() && n < AT_RX_SIZE - 1)
-      _atRxBuf[n++] = (char)Serial1.read();
-    _atRxBuf[n] = '\0';
-    if (urc  && strstr(_atRxBuf, urc))  {
-#if CELL_AT_VERBOSE
-      Log(LOG, "[URC wait=%s] << %s\n", urc, _atRxBuf);
-#endif
-      return true;
-    }
-    if (fail && strstr(_atRxBuf, fail)) {
-#if CELL_AT_VERBOSE
-      Log(LOG, "[URC wait=%s] << FAIL: %s\n", urc, _atRxBuf);
-#endif
-      return false;
-    }
+  const uint32_t t0 = millis();
+  bool ok = false;
+  for (;;) {
+    atRxPump();
+    const char* p = strstr(_atRxBuf, urc);
+    if (p && strstr(p, "\r\n")) { ok = true; break; }
+    if (fail && strstr(_atRxBuf, fail)) break;
+    if (atFinal(_atRxBuf) < 0) break;
+    if (millis() - t0 >= timeoutMs) break;
     vTaskDelay(pdMS_TO_TICKS(10));
   }
 #if CELL_AT_VERBOSE
-  Log(LOG, "[URC wait=%s] << TIMEOUT (%s)\n", urc, _atRxBuf);
+  Log(LOG, "AT<< [%s] %s%s\n", urc, atResp(), ok ? "" : " [FAIL]");
 #endif
-  return false;
+  return ok;
+}
+
+/**
+ * @brief Wait for the '>' data-entry prompt (AT+CMGS, AT+SHBOD).
+ * @return 1 = prompt, -1 = command rejected, 0 = timeout.
+ */
+static int atWaitPrompt(uint32_t timeoutMs) {
+  const uint32_t t0 = millis();
+  for (;;) {
+    atRxPump();
+    if (strchr(_atRxBuf, '>')) return 1;
+    if (atFinal(_atRxBuf) < 0) return -1;
+    if (millis() - t0 >= timeoutMs) return 0;
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
 }
 
 /**
@@ -312,10 +419,10 @@ static bool atWaitURC(const char* urc, const char* fail, uint32_t timeoutMs) {
  * @return Raw AT+CSQ rssi (0–31 or 99 for "not detectable").
  */
 static uint8_t readCSQ() {
-  if (atCapture("AT+CSQ", 2000)) {
+  if (atCmd("AT+CSQ", 2000)) {
     const char* p = strstr(_atRxBuf, "+CSQ:");
     if (p) {
-      uint8_t n = (uint8_t)atoi(p + 5);
+      const uint8_t n = (uint8_t)atoi(p + 5);
       updateRSSI(n);
       return n;
     }
@@ -323,39 +430,274 @@ static uint8_t readCSQ() {
   return 99;
 }
 
-/** @brief Log current CSQ/RSSI and CEREG state at LOG level. */
+/**
+ * @brief Query AT+CEREG? and return the EPS registration status value.
+ * @return EPS stat: 1 = home, 5 = roaming, 0/2/3/4 = not registered (0 on failure).
+ */
+static uint8_t getEPSReg() {
+  if (!atCmd("AT+CEREG?", 2000)) return 0;
+  const char* p = strstr(_atRxBuf, "+CEREG:");
+  if (!p) return 0;
+  p = strchr(p, ',');
+  return p ? (uint8_t)atoi(p + 1) : 0;
+}
+
+/** @return @c true if AT+CEREG? reports home (1) or roaming (5) registration. */
+static bool isRegistered() {
+  const uint8_t eps = getEPSReg();
+  return eps == 1 || eps == 5;
+}
+
+/** @brief Log signal, operator and serving-cell details. */
 static void logModemDiag() {
-  uint8_t csq = readCSQ();
-  Log(LOG, "  CSQ raw=%d  RSSI=%d dBm\n", csq, (int)_rssi);
-  atCapture("AT+CEREG?", 2000);
-  atCapture("AT+COPS?",  3000);
+  const uint8_t csq = readCSQ();
+  Log(NOTIFY, "Cell: CSQ=%d  RSSI=%d dBm\n", csq, (int)_rssi);
+  if (atCmd("AT+COPS?", 3000)) Log(NOTIFY, "Cell: %s\n", atResp());
+  if (atCmd("AT+CPSI?", 3000)) Log(NOTIFY, "Cell: %s\n", atResp());
+}
+
+/** @brief Read the SIM ICCID with AT+CCID and store it for CellSIMString(). */
+static void readCCID() {
+  if (!atCmd("AT+CCID", 3000)) {
+    Log(ERROR, "SIM CCID: read failed (%s)\n", atResp());
+    return;
+  }
+  const char* p = _atRxBuf;
+  while (*p && !isdigit((unsigned char)*p)) p++;
+  char ccid[21];
+  size_t n = 0;
+  while (n < sizeof(ccid) - 1 && isxdigit((unsigned char)p[n])) { ccid[n] = p[n]; n++; }
+  ccid[n] = '\0';
+  if (n < 18) {
+    Log(ERROR, "SIM CCID: unexpected reply (%s)\n", atResp());
+    return;
+  }
+  xSemaphoreTake(_mutex, portMAX_DELAY);
+  strlcpy(_simCCID, ccid, sizeof(_simCCID));
+  xSemaphoreGive(_mutex);
+  Log(NOTIFY, "SIM CCID: %s\n", ccid);
+}
+
+/* ── Modem power and UART ──────────────────────────────────────────────── */
+
+/**
+ * @brief Drive RST and PWRKEY to their released (HIGH) level.
+ *
+ * pinMode(OUTPUT) starts the pin LOW, which the modem reads as a pressed
+ * power key / asserted reset, so the HIGH write must follow immediately.
+ */
+static void modemPinsIdle() {
+  pinMode(FONA_RST, OUTPUT);
+  digitalWrite(FONA_RST, HIGH);
+  pinMode(FONA_PWRKEY, OUTPUT);
+  digitalWrite(FONA_PWRKEY, HIGH);
+}
+
+/** @brief Change the Serial1 baud rate (no-op if unchanged). */
+static void setBaud(uint32_t b) {
+  if (b == _baud) return;
+  Serial1.updateBaudRate(b);
+  _baud = b;
+  vTaskDelay(pdMS_TO_TICKS(20));
+}
+
+/**
+ * @brief Check whether the modem answers AT, trying both supported baud rates.
+ *
+ * Leaves Serial1 at the rate that answered.  A modem found at CELL_BAUD_ALT
+ * is switched to CELL_BAUD with AT+IPR.
+ *
+ * @return @c true if the modem answered.
+ */
+static bool modemProbe() {
+  const uint32_t rates[2] = { _baud, (_baud == CELL_BAUD) ? CELL_BAUD_ALT : CELL_BAUD };
+  for (uint8_t r = 0; r < 2; r++) {
+    setBaud(rates[r]);
+    for (uint8_t i = 0; i < 3; i++) {
+      if (!atCmd("AT", 300)) continue;
+      if (_baud != CELL_BAUD) {
+        Log(NOTIFY, "Cell: modem answered at %lu baud -- switching to %lu\n",
+            (unsigned long)_baud, (unsigned long)CELL_BAUD);
+        char cmd[24];
+        snprintf(cmd, sizeof(cmd), "AT+IPR=%lu", (unsigned long)CELL_BAUD);
+        const uint32_t old = _baud;
+        if (atCmd(cmd, 1000)) {
+          vTaskDelay(pdMS_TO_TICKS(100));
+          setBaud(CELL_BAUD);
+          if (!atCmd("AT", 500) && !atCmd("AT", 500)) setBaud(old);  /* stay where it works */
+        }
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+/** @brief Poll modemProbe() until the modem answers or @p timeoutMs passes. */
+static bool modemWaitReady(uint32_t timeoutMs) {
+  const uint32_t t0 = millis();
+  for (;;) {
+    if (modemProbe()) return true;
+    if (millis() - t0 >= timeoutMs) return false;
+    vTaskDelay(pdMS_TO_TICKS(500));
+  }
+}
+
+/** @brief Pulse the hardware RST line. */
+static void modemResetPulse() {
+  digitalWrite(FONA_RST, LOW);
+  vTaskDelay(pdMS_TO_TICKS(1000));
+  digitalWrite(FONA_RST, HIGH);
+}
+
+/**
+ * @brief Restart the modem: AT+CFUN=1,1, or the RST line if it does not answer.
+ * @return @c true once the modem answers again.
+ */
+static bool modemSoftRestart() {
+  atSend("AT+CFUN=1,1");
+  if (atWaitFinal(10000) != 1) modemResetPulse();
+  vTaskDelay(pdMS_TO_TICKS(5000));
+  return modemWaitReady(20000);
+}
+
+/**
+ * @brief Power the modem off: AT+CPOWD=1, PWRKEY pulse only if it is still on.
+ * @return @c true if the modem is known to be off.
+ */
+static bool modemPowerOff() {
+  atSend("AT+CPOWD=1");
+  if (atWaitURC("POWER DOWN", nullptr, 10000)) {
+    Log(NOTIFY, "Cell: modem powered down\n");
+    vTaskDelay(pdMS_TO_TICKS(2000));
+    return true;
+  }
+  vTaskDelay(pdMS_TO_TICKS(1000));
+  if (!atCmd("AT", 500) && !atCmd("AT", 500)) {
+    /* Silent: off already (URC lost) or hung.  A PWRKEY pulse would turn
+       an off modem back on, so leave it; CS_BOOT probes before acting. */
+    Log(NOTIFY, "Cell: no POWER DOWN but modem silent -- treating as off\n");
+    return false;
+  }
+  Log(ERROR, "Cell: AT+CPOWD ignored -- PWRKEY off pulse\n");
+  digitalWrite(FONA_PWRKEY, LOW);
+  vTaskDelay(pdMS_TO_TICKS(1500));
+  digitalWrite(FONA_PWRKEY, HIGH);
+  vTaskDelay(pdMS_TO_TICKS(2000));
+  return false;
+}
+
+/** @return @c true if the stored network mode is LTE-only Cat-M1 + NB-IoT. */
+static bool lteModeOk() {
+  /* Right after a restart these queries can return ERROR while the modem is
+     still starting up, so retry before deciding the mode is wrong. */
+  char cnmpResp[40] = "", cmnbResp[40] = "";
+  bool cnmp = false, cmnb = false;
+  for (uint8_t i = 0; i < 5 && !(cnmp && cmnb); i++) {
+    if (i) vTaskDelay(pdMS_TO_TICKS(1000));
+    if (!cnmp) {
+      cnmp = atCmd("AT+CNMP?", 2000) && strstr(_atRxBuf, "+CNMP: 38");
+      strlcpy(cnmpResp, atResp(), sizeof(cnmpResp));
+    }
+    if (!cmnb) {
+      cmnb = atCmd("AT+CMNB?", 2000) && strstr(_atRxBuf, "+CMNB: 3");
+      strlcpy(cmnbResp, atResp(), sizeof(cmnbResp));
+    }
+  }
+  if (!(cnmp && cmnb)) Log(ERROR, "Cell: mode check: %s / %s\n", cnmpResp, cmnbResp);
+  return cnmp && cmnb;
+}
+
+/**
+ * @brief Log everything that decides whether the modem can find a network.
+ * Called when registration times out, so the log shows the cause.
+ */
+static void logRegDiag() {
+  static const char* const cmds[] = {
+    "AT+CFUN?", "AT+CNMP?", "AT+CMNB?", "AT+CGNSPWR?", "AT+CPSI?", "AT+CEER",
+    "AT+COPS?", "AT+CGDCONT?", "AT+CPSMS?", "AT+CBANDCFG?",
+    "AT+CRSM=176,28539,0,0,12"  /* SIM forbidden-network list (EF_FPLMN) */
+  };
+  for (const char* c : cmds) {
+    const bool ok = atCmd(c, 5000);
+    Log(ERROR, "Cell diag %s -> %s%s\n", c, atResp(), ok ? "" : " [ERR]");
+  }
 }
 
 /* ── Clock management ──────────────────────────────────────────────────── */
 
-/**
- * @brief Check whether the modem RTC holds a plausible date (year ≥ 2024).
- *
- * The SIM7070G powers up with its clock at 1980-01-06 (GPS epoch 0).
- * TLS certificate expiry checks fail until a valid time is set.
- *
- * @return @c true if the modem year is 2024 or later.
- */
-static bool clockIsValid() {
-  atCapture("AT+CCLK?", 2000);
-  const char* p = strstr(_atRxBuf, "+CCLK:");
-  if (!p) return false;
-  p += 6;
-  while (*p == ' ' || *p == '"') p++;
-  return atoi(p) >= 24;
+static bool     _clkValid  = false;  /**< ESP-side copy of UTC is meaningful */
+static uint32_t _clkUtc    = 0;      /**< UTC seconds at _clkMillis */
+static uint32_t _clkMillis = 0;
+
+/** @brief Days since 1970-01-01 for a civil date (proleptic Gregorian). */
+static int32_t daysFromCivil(int y, int m, int d) {
+  y -= (m <= 2);
+  const int32_t era = (y >= 0 ? y : y - 399) / 400;
+  const int32_t yoe = y - era * 400;
+  const int32_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  const int32_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + doe - 719468;
+}
+
+/** @brief Civil date for a count of days since 1970-01-01. */
+static void civilFromDays(int32_t z, int* y, int* m, int* d) {
+  z += 719468;
+  const int32_t era = (z >= 0 ? z : z - 146096) / 146097;
+  const int32_t doe = z - era * 146097;
+  const int32_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  const int32_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  const int32_t mp  = (5 * doy + 2) / 153;
+  *d = doy - (153 * mp + 2) / 5 + 1;
+  *m = mp < 10 ? mp + 3 : mp - 9;
+  *y = yoe + era * 400 + (*m <= 2);
 }
 
 /**
- * @brief Set the modem RTC from the firmware build date.
+ * @brief Read the modem RTC as UTC seconds.
  *
- * Used as a fallback when network time (AT+CTZU) is unavailable.
- * Sets time to 00:00:00 UTC on the build date, which is good enough for
- * TLS certificate validation in most deployments.
+ * The SIM7070G powers up at 1980-01-06, which reads as year 80 and is
+ * rejected, as is anything before 2024.  The time-zone field is in quarter
+ * hours.
+ *
+ * @param utcOut Receives UTC seconds since 1970 on success.
+ * @return @c true if the modem holds a plausible time.
+ */
+static bool modemClockRead(uint32_t* utcOut) {
+  if (!atCmd("AT+CCLK?", 2000)) return false;
+  const char* p = strstr(_atRxBuf, "+CCLK:");
+  if (!p || !(p = strchr(p, '"'))) return false;
+  int yy, mo, dd, hh, mi, ss, tz = 0;
+  char sign = '+';
+  const int n = sscanf(p + 1, "%d/%d/%d,%d:%d:%d%c%d", &yy, &mo, &dd, &hh, &mi, &ss, &sign, &tz);
+  if (n < 6 || yy < 24 || yy > 79 || mo < 1 || mo > 12 || dd < 1 || dd > 31) return false;
+  int64_t t = (int64_t)daysFromCivil(2000 + yy, mo, dd) * 86400LL
+            + (int64_t)hh * 3600 + (int64_t)mi * 60 + ss;
+  if (n == 8) {
+    const int64_t off = (int64_t)tz * 15 * 60;
+    t -= (sign == '-') ? -off : off;
+  }
+  *utcOut = (uint32_t)t;
+  return true;
+}
+
+/** @brief Set the modem RTC to @p utc (UTC, zone +00). */
+static bool modemClockSet(uint32_t utc) {
+  int y, m, d;
+  civilFromDays((int32_t)(utc / 86400UL), &y, &m, &d);
+  const uint32_t s = utc % 86400UL;
+  char cmd[48];
+  snprintf(cmd, sizeof(cmd), "AT+CCLK=\"%02d/%02d/%02d,%02lu:%02lu:%02lu+00\"",
+           y % 100, m, d, (unsigned long)(s / 3600UL),
+           (unsigned long)((s / 60UL) % 60UL), (unsigned long)(s % 60UL));
+  return atCmd(cmd, 3000);
+}
+
+/**
+ * @brief Set the modem RTC to 00:00 UTC on the firmware build date.
+ *
+ * Last resort when neither network time nor an earlier reading is
+ * available: close enough for TLS certificate date checks.
  */
 static void clockSetFromBuildDate() {
   static const char* const months[] = {
@@ -369,210 +711,301 @@ static void clockSetFromBuildDate() {
   for (int i = 0; i < 12; i++) {
     if (strncmp(mon, months[i], 3) == 0) { m = i + 1; break; }
   }
-  char cmd[48];
-  snprintf(cmd, sizeof(cmd), "AT+CCLK=\"%02d/%02d/%02d,00:00:00+00\"",
-           year % 100, m, day);
-  atCmd(cmd, "OK", 3000);
+  modemClockSet((uint32_t)daysFromCivil(year, m, day) * 86400UL);
   Log(NOTIFY, "Cell: clock set from build date %s\n", __DATE__);
 }
 
 /**
- * @brief Enable network time sync (AT+CTZU) and poll until the clock is valid.
+ * @brief Make sure the modem RTC holds a plausible time before any HTTPS call.
  *
- * Polls up to 20 × 500 ms = 10 s for the network to provide time.
- * Falls back to clockSetFromBuildDate() if the network does not respond.
- * Must be called before any HTTPS operation.
+ * Uses network time (AT+CTZU=1 is set in CS_INIT, before attach) when it is
+ * there.  Otherwise restores the last good reading, carried forward by
+ * millis(), which keeps the clock right across duty-cycle power-downs.
+ * The build date is the last resort.
  */
 static void clockInit() {
-  atCmd("AT+CTZU=1", "OK", 2000);
-  for (int i = 0; i < 20; i++) {
+  uint32_t utc;
+  const int polls = _clkValid ? 4 : 20;  /* network time normally lands within seconds of attach */
+  for (int i = 0; i < polls; i++) {
+    if (modemClockRead(&utc)) {
+      _clkUtc    = utc;
+      _clkMillis = millis();
+      _clkValid  = true;
+      Log(NOTIFY, "Cell: modem clock valid\n");
+      return;
+    }
     vTaskDelay(pdMS_TO_TICKS(500));
-    if (clockIsValid()) {
-      Log(NOTIFY, "Cell: clock synced from network\n");
+  }
+  if (_clkValid) {
+    utc = _clkUtc + (millis() - _clkMillis) / 1000UL;
+    if (modemClockSet(utc)) {
+      Log(NOTIFY, "Cell: clock restored from last network time\n");
       return;
     }
   }
-  if (!clockIsValid()) {
-    Log(NOTIFY, "Cell: no network time -- using build date\n");
-    clockSetFromBuildDate();
-  }
+  Log(NOTIFY, "Cell: no network time -- using build date\n");
+  clockSetFromBuildDate();
 }
 
 /* ── Bearer management ─────────────────────────────────────────────────── */
 
 /**
- * @brief Check whether PDP context 0 is active.
- * @return @c true if AT+CNACT? reports @c "0,1," (active).
+ * @brief Read the state of PDP context 0.
+ * @return @c <statusx> from AT+CNACT? (0 inactive, 1 active, 2 in operation),
+ *         or -1 if the query failed.
  */
-static bool bearerIsActive() {
-  atCapture("AT+CNACT?", 5000);
-  return strstr(_atRxBuf, "0,1,") != nullptr;
+static int bearerStatus() {
+  if (!atCmd("AT+CNACT?", 5000)) return -1;
+  const char* p = strstr(_atRxBuf, "+CNACT: 0,");
+  return p ? atoi(p + 10) : -1;
+}
+
+/** @return @c true if PDP context 0 is active. */
+static bool bearerIsActive() { return bearerStatus() == 1; }
+
+/** @brief Deactivate PDP context 0 (also closes any socket / HTTPS session on it). */
+static void bearerDeactivate() {
+  atSend("AT+CNACT=0,0");
+  atWaitURC("+APP PDP: 0,DEACTIVE", nullptr, 10000);  /* returns early on ERROR (already down) */
+  vTaskDelay(pdMS_TO_TICKS(1000));
 }
 
 /**
- * @brief Activate PDP bearer 0 with retry.
+ * @brief Bring PDP context 0 up, retrying with a clean deactivate in between.
  *
- * Sends AT+CNACT=0,1 and waits for the @c "+APP PDP: 0,ACTIVE" URC.
- * Returns immediately if the bearer is already active.
+ * Returns immediately if the bearer is already active.  Waits for the
+ * "+APP PDP: 0,ACTIVE" URC; an immediate ERROR fails the attempt at once
+ * instead of waiting out the timeout.
  *
  * @param maxRetries Maximum number of activation attempts.
  * @return @c true if the bearer is active on return.
  */
 static bool bearerActivate(uint8_t maxRetries = 3) {
   for (uint8_t i = 0; i < maxRetries; i++) {
-    if (bearerIsActive()) return true;
+    int st = bearerStatus();
+    if (st == 1) return true;
+    if (st == 2) {  /* transition in progress */
+      vTaskDelay(pdMS_TO_TICKS(3000));
+      if (bearerIsActive()) return true;
+    }
+    if (i > 0) bearerDeactivate();  /* clear a half-open context before retrying */
     Log(NOTIFY, "Cell: activating bearer (attempt %d/%d)\n", i + 1, maxRetries);
-    atFlush();
-    Serial1.print("AT+CNACT=0,1\r\n");
-    if (atWaitURC("+APP PDP: 0,ACTIVE", "DEACTIVE", 30000)) {
+    atSend("AT+CNACT=0,1");
+    if (atWaitURC("+APP PDP: 0,ACTIVE", "0,DEACTIVE", 30000)) {
       Log(NOTIFY, "Cell: bearer active\n");
       return true;
     }
-    Log(ERROR, "Cell: bearer activate failed\n");
-    if (i + 1 < maxRetries) vTaskDelay(pdMS_TO_TICKS(5000));
+    Log(ERROR, "Cell: bearer activate failed (%s)\n", atResp());
+    vTaskDelay(pdMS_TO_TICKS(3000));
   }
-  return false;
+  return bearerIsActive();
 }
 
 /* ── HTTPS session (SH* command set) ──────────────────────────────────── */
 
-/* Forward declaration needed by shCleanup. */
-static void shDrainRead(int dlen);
+static int  _shUnread = 0;        /**< Body bytes of the last +SHREQ not yet read with AT+SHREAD */
+static char _shRespBody[128];     /**< Start of the last response body (for logging) */
 
 /**
- * @brief Clean up any lingering HTTPS session before opening a new one.
+ * @brief Read the HTTPS response body of the last request.
  *
- * If AT+SHSTATE? reports an open session, drains any unread body (SHDISC
- * fails with "operation not allowed" if body data is pending) then issues
- * AT+SHDISC.
+ * AT+SHDISC returns "operation not allowed" while body data is unread, so
+ * this runs after every AT+SHREQ.  Reply layout: OK, then
+ * "+SHREAD: <len>" followed by <len> raw bytes.  Asking for more bytes than
+ * were received is an error, so @p dlen must be the +SHREQ length.
+ *
+ * @param dlen Body length from the +SHREQ URC.
+ */
+static void shDrainRead(int dlen) {
+  _shRespBody[0] = '\0';
+  if (dlen <= 0) { _shUnread = 0; return; }
+  char cmd[32];
+  snprintf(cmd, sizeof(cmd), "AT+SHREAD=0,%d", dlen);
+  atSend(cmd);
+  if (!atWaitURC("+SHREAD:", nullptr, 10000)) {
+    Log(ERROR, "HTTPS: AT+SHREAD failed (%s)\n", atResp());
+    return;  /* _shUnread stays set: shCleanup() will retry before SHDISC */
+  }
+  /* Wait until all <len> data bytes after the header line have arrived. */
+  const char* p    = strstr(_atRxBuf, "+SHREAD:");
+  const int   len  = atoi(p + 8);
+  const char* data = strstr(p, "\r\n") + 2;
+  const uint32_t dataStart = _atRxTotal - (uint32_t)_atRxLen + (uint32_t)(data - _atRxBuf);
+  const uint32_t t0 = millis();
+  while ((int32_t)(_atRxTotal - dataStart) < len && millis() - t0 < 3000) {
+    vTaskDelay(pdMS_TO_TICKS(10));
+    atRxPump();
+  }
+  p = strstr(_atRxBuf, "+SHREAD:");
+  if (p && (p = strstr(p, "\r\n"))) {
+    strlcpy(_shRespBody, p + 2, sizeof(_shRespBody));
+    for (char* c = _shRespBody; *c; c++) if (*c == '\r' || *c == '\n') *c = ' ';
+  }
+  _shUnread = 0;
+}
+
+/**
+ * @brief Close any lingering HTTPS session before opening a new one.
+ *
+ * Reads any unread body first (SHDISC refuses otherwise).  If SHDISC still
+ * fails, the bearer is cycled, which tears the session down with it.
  */
 static void shCleanup() {
-  atCapture("AT+SHSTATE?", 3000);
-  if (strstr(_atRxBuf, "+SHSTATE: 1")) {
-    shDrainRead(512);
-    atCmd("AT+SHDISC", "OK", 10000);
+  if (atCmd("AT+SHSTATE?", 3000) && strstr(_atRxBuf, "+SHSTATE: 0")) {
+    _shUnread = 0;
+    return;
   }
-  vTaskDelay(pdMS_TO_TICKS(200));
+  if (_shUnread > 0) shDrainRead(_shUnread);
+  if (atCmd("AT+SHDISC", 10000)) {
+    _shUnread = 0;
+    vTaskDelay(pdMS_TO_TICKS(200));
+    return;
+  }
+  Log(ERROR, "HTTPS: AT+SHDISC failed (%s) -- cycling bearer\n", atResp());
+  bearerDeactivate();
+  _shUnread = 0;
 }
 
 /**
  * @brief Open a TLS 1.2 HTTPS session to api.pushover.net.
  *
- * Cleans up any stale session first, then configures TLS (no cert verify),
- * sets the target URL, and performs the TLS handshake (AT+SHCONN, up to 30 s).
+ * Cleans up any stale session first, then configures TLS (no cert verify,
+ * RTC time ignored), sets the target URL, and performs the TLS handshake.
  *
  * @return @c true if AT+SHCONN responded with OK.
  */
 static bool shConnect() {
   shCleanup();
-  atCmd("AT+CSSLCFG=\"sslversion\",1,3",                "OK", 3000);
-  atCmd("AT+SHSSL=1,\"\"",                               "OK", 3000);  /* empty-string arg is mandatory */
-  atCmd("AT+SHCONF=\"URL\",\"https://api.pushover.net\"","OK", 3000);
-  atCmd("AT+SHCONF=\"BODYLEN\",1024",                    "OK", 3000);
-  atCmd("AT+SHCONF=\"HEADERLEN\",350",                   "OK", 3000);
-  return atCmd("AT+SHCONN", "OK", 30000);
-}
-
-/**
- * @brief Read and discard @p dlen bytes of HTTPS response body.
- *
- * AT+SHDISC returns "operation not allowed" when unread body data is
- * pending.  This function must be called after every AT+SHREQ before
- * calling shDisconnect().
- *
- * @param dlen Number of bytes to read (from the +SHREQ response length field).
- */
-static void shDrainRead(int dlen) {
-  if (dlen <= 0) return;
-  char cmd[32];
-  snprintf(cmd, sizeof(cmd), "AT+SHREAD=0,%d", dlen);
-  atFlush();
-  Serial1.print(cmd);
-  Serial1.print("\r\n");
-  _atRxBuf[0] = '\0';
-  size_t n = 0;
-  uint32_t t0 = millis();
-  while (millis() - t0 < 10000) {
-    while (Serial1.available() && n < AT_RX_SIZE - 1)
-      _atRxBuf[n++] = (char)Serial1.read();
-    _atRxBuf[n] = '\0';
-    if (strstr(_atRxBuf, "ERROR") ||
-        (strstr(_atRxBuf, "+SHREAD:") && strstr(_atRxBuf, "OK"))) {
-      vTaskDelay(pdMS_TO_TICKS(200));
-      while (Serial1.available() && n < AT_RX_SIZE - 1)
-        _atRxBuf[n++] = (char)Serial1.read();
-      break;
-    }
-    vTaskDelay(pdMS_TO_TICKS(10));
+  atCmd("AT+CSSLCFG=\"sslversion\",1,3", 3000);
+  atCmd("AT+CSSLCFG=\"ignorertctime\",1,1", 3000);  /* don't fail on a wrong modem clock */
+  atCmd("AT+SHSSL=1,\"\"", 3000);                    /* empty-string arg is mandatory */
+  const bool cfg = atCmd("AT+SHCONF=\"URL\",\"https://api.pushover.net\"", 3000)
+                && atCmd("AT+SHCONF=\"BODYLEN\",1024", 3000)
+                && atCmd("AT+SHCONF=\"HEADERLEN\",350", 3000);
+  if (!cfg) {
+    Log(ERROR, "HTTPS: AT+SHCONF failed (%s)\n", atResp());
+    return false;
   }
+  atSend("AT+SHCONN");
+  if (atWaitFinal(45000) == 1) return true;
+  Log(ERROR, "HTTPS: AT+SHCONN failed (%s)\n", atResp());
+  return false;
 }
 
 /**
- * @brief Set request headers/parameters and POST to /1/messages.json.
+ * @brief Set the request body with AT+SHBOD=<len>,<timeout>.
+ * @return 1 = accepted, -1 = command rejected (unsupported), 0 = failure.
+ */
+static int shSetBody(const String& body) {
+  char cmd[40];
+  snprintf(cmd, sizeof(cmd), "AT+SHBOD=%u,10000", (unsigned)body.length());
+  atSend(cmd);
+  const int pr = atWaitPrompt(5000);
+  if (pr < 0) return -1;
+  if (pr == 0) {
+    Serial1.write((uint8_t)0x1B);  /* ESC: leave data-entry mode if the prompt was missed */
+    vTaskDelay(pdMS_TO_TICKS(200));
+    return 0;
+  }
+  atRxReset();
+  Serial1.write((const uint8_t*)body.c_str(), body.length());
+  return atWaitFinal(12000) == 1 ? 1 : 0;
+}
+
+/**
+ * @brief AT+SHPARA fallback for one form field (values capped at 64 bytes).
+ * @return @c true on OK.
+ */
+static bool shPara(const char* key, const char* value) {
+  String v = shParamSanitize(value);
+  if (v.length() > 64) {
+    size_t cut = 64;
+    if (v[cut - 1] == '%')      cut -= 1;  /* don't split a %XX escape */
+    else if (v[cut - 2] == '%') cut -= 2;
+    v.remove(cut);
+    Log(NOTIFY, "POVR: %s truncated to 64 bytes (AT+SHPARA limit)\n", key);
+  }
+  char cmd[112];
+  snprintf(cmd, sizeof(cmd), "AT+SHPARA=\"%s\",\"%s\"", key, v.c_str());
+  if (atCmd(cmd, 3000)) return true;
+  Log(ERROR, "POVR: AT+SHPARA %s failed (%s)\n", key, atResp());
+  return false;
+}
+
+/**
+ * @brief Set headers and body, then POST to /1/messages.json.
  *
- * Reads the Pushover token and user key from FSInterface.  Sanitises
- * @p title and @p message before passing them to AT+SHPARA.  Waits for
- * the +SHREQ URC (up to 25 s), then drains the response body.
+ * The form body is fully URL-encoded and sent with AT+SHBOD, which has no
+ * 64-byte value limit.  If the modem rejects AT+SHBOD twice it falls back to
+ * AT+SHPARA for good.  Waits for the complete +SHREQ URC line before
+ * parsing it, then reads the whole response body.
  *
  * @param title   Notification title.
  * @param message Notification body.
  * @return HTTP status code (200 on success); 0 on modem communication failure.
  */
 static int shPost(const char* title, const char* message) {
-  char cmd[512];
+  if (!atCmd("AT+SHCHEAD", 3000) ||
+      !atCmd("AT+SHAHEAD=\"Content-Type\",\"application/x-www-form-urlencoded\"", 3000)) {
+    Log(ERROR, "POVR: header setup failed (%s)\n", atResp());
+    return 0;
+  }
+  atCmd("AT+SHCPARA", 3000);
 
-  atCmd("AT+SHCHEAD", "OK", 3000);
-  atCmd("AT+SHAHEAD=\"Content-Type\",\"application/x-www-form-urlencoded\"", "OK", 3000);
-  atCmd("AT+SHCPARA", "OK", 3000);
+  const String token   = GetPushoverToken();
+  const String userKey = GetPushoverUserKey();
 
-  String token   = GetPushoverToken();
-  String userKey = GetPushoverUserKey();
-
-  snprintf(cmd, sizeof(cmd), "AT+SHPARA=\"token\",\"%s\"", token.c_str());
-  atCmd(cmd, "OK", 3000);
-  snprintf(cmd, sizeof(cmd), "AT+SHPARA=\"user\",\"%s\"", userKey.c_str());
-  atCmd(cmd, "OK", 3000);
-  snprintf(cmd, sizeof(cmd), "AT+SHPARA=\"title\",\"%s\"", shParamSanitize(title).c_str());
-  atCmd(cmd, "OK", 3000);
-  snprintf(cmd, sizeof(cmd), "AT+SHPARA=\"message\",\"%s\"", shParamSanitize(message).c_str());
-  atCmd(cmd, "OK", 3000);
-
-  atFlush();
-  Serial1.print("AT+SHREQ=\"/1/messages.json\",3\r\n");
-  _atRxBuf[0] = '\0';
-  size_t n = 0;
-  uint32_t t0 = millis();
-  while (millis() - t0 < 25000) {
-    while (Serial1.available() && n < AT_RX_SIZE - 1)
-      _atRxBuf[n++] = (char)Serial1.read();
-    _atRxBuf[n] = '\0';
-    if (strstr(_atRxBuf, "+SHREQ:") || strstr(_atRxBuf, "ERROR")) break;
-    vTaskDelay(pdMS_TO_TICKS(10));
+  int bodyRes = -1;
+  if (_useShbod) {
+    String body;
+    body.reserve(640);
+    formAppend(body, "token",   token.c_str());
+    formAppend(body, "user",    userKey.c_str());
+    formAppend(body, "title",   title);
+    formAppend(body, "message", message);
+    bodyRes = shSetBody(body);
+    if (bodyRes == 0) {
+      Log(ERROR, "POVR: AT+SHBOD failed (%s)\n", atResp());
+      return 0;
+    }
+    if (bodyRes < 0) {
+      Log(ERROR, "POVR: AT+SHBOD rejected (%s) -- using AT+SHPARA\n", atResp());
+      if (++_shbodRejects >= 2) _useShbod = false;
+    } else {
+      _shbodRejects = 0;
+    }
+  }
+  if (bodyRes != 1) {
+    if (!shPara("token", token.c_str()) || !shPara("user", userKey.c_str()) ||
+        !shPara("title", title)         || !shPara("message", message))
+      return 0;
   }
 
-  /* Parse +SHREQ: "POST",<status>,<dlen> */
-  const char* p = strstr(_atRxBuf, "+SHREQ:");
+  atSend("AT+SHREQ=\"/1/messages.json\",3");
+  if (!atWaitURC("+SHREQ:", nullptr, 60000)) {
+    Log(ERROR, "POVR: no +SHREQ result (%s)\n", atResp());
+    return 0;
+  }
+  /* +SHREQ: "POST",<status>,<dlen> — the whole line is in the buffer */
+  const char* p = strchr(strstr(_atRxBuf, "+SHREQ:"), ',');
   if (!p) return 0;
+  const int status = atoi(++p);
   p = strchr(p, ',');
-  if (!p) return 0;
-  int status = atoi(++p);
-  p = strchr(p, ',');
-  int dlen = p ? atoi(p + 1) : 0;
+  const int dlen = p ? atoi(p + 1) : 0;
 
+  _shUnread = dlen;
   shDrainRead(dlen);
+  if (status != 200 && _shRespBody[0]) Log(ERROR, "POVR: server reply: %s\n", _shRespBody);
   return status;
 }
 
-/**
- * @brief Close the HTTPS session.
- *
- * If AT+SHDISC fails (unread body still pending), calls shCleanup() to
- * drain the body and retry the disconnect.
- */
+/** @brief Close the HTTPS session (shCleanup() handles a refused SHDISC). */
 static void shDisconnect() {
-  if (!atCmd("AT+SHDISC", "OK", 10000))
-    shCleanup();
-  vTaskDelay(pdMS_TO_TICKS(200));
+  if (_shUnread == 0 && atCmd("AT+SHDISC", 10000)) {
+    vTaskDelay(pdMS_TO_TICKS(200));
+    return;
+  }
+  shCleanup();
 }
 
 /* ── SMS via AT+CMGS ───────────────────────────────────────────────────── */
@@ -588,80 +1021,108 @@ static void shDisconnect() {
  * @return @c true if +CMGS confirmation was received.
  */
 static bool smsSend(const char* number, const char* message) {
-  if (!atCmd("AT+CMGF=1", "OK", 3000)) return false;
+  if (!atCmd("AT+CMGF=1", 3000)) return false;
 
-  char cmd[32];
+  char cmd[64];
   snprintf(cmd, sizeof(cmd), "AT+CMGS=\"%s\"", number);
-  atFlush();
-  Serial1.print(cmd);
-  Serial1.print("\r\n");
-
-  _atRxBuf[0] = '\0';
-  size_t n = 0;
-  uint32_t t0 = millis();
-  while (millis() - t0 < 10000) {
-    while (Serial1.available() && n < AT_RX_SIZE - 1)
-      _atRxBuf[n++] = (char)Serial1.read();
-    _atRxBuf[n] = '\0';
-    if (strchr(_atRxBuf, '>'))     break;
-    if (strstr(_atRxBuf, "ERROR")) return false;
-    vTaskDelay(pdMS_TO_TICKS(10));
+  atSend(cmd);
+  const int pr = atWaitPrompt(10000);
+  if (pr != 1) {
+    if (pr == 0) Serial1.write((uint8_t)0x1B);  /* ESC: abort data entry */
+    Log(ERROR, "SMS: no prompt (%s)\n", atResp());
+    return false;
   }
-  if (!strchr(_atRxBuf, '>')) return false;
 
-  Serial1.print(message);
-  Serial1.write(0x1A);  /* Ctrl-Z submits the message */
+  atRxReset();
+  for (const char* c = message; *c; c++)
+    if (*c != 0x1A && *c != 0x1B) Serial1.write((uint8_t)*c);  /* Ctrl-Z/ESC would end entry early */
+  Serial1.write((uint8_t)0x1A);  /* Ctrl-Z submits the message */
 
-  _atRxBuf[0] = '\0';
-  n = 0;
-  t0 = millis();
-  while (millis() - t0 < 60000) {
-    while (Serial1.available() && n < AT_RX_SIZE - 1)
-      _atRxBuf[n++] = (char)Serial1.read();
-    _atRxBuf[n] = '\0';
-    if (strstr(_atRxBuf, "+CMGS:")) return true;
-    if (strstr(_atRxBuf, "ERROR"))  return false;
-    vTaskDelay(pdMS_TO_TICKS(10));
+  if (!atWaitURC("+CMGS:", nullptr, 60000)) {
+    Log(ERROR, "SMS: submit failed (%s)\n", atResp());
+    return false;
   }
-  return false;
+  atWaitFinal(2000);  /* consume the trailing OK */
+  return true;
 }
 
 /**
  * @brief Send an SMS with up to 2 attempts and log the outcome.
- * @param number  Destination phone number.
- * @param message SMS body text.
+ * @return @c true if the SMS was accepted by the network.
  */
-static void doSMSSend(const char* number, const char* message) {
+static bool doSMSSend(const char* number, const char* message) {
   Log(NOTIFY, "SMS: sending to %s\n", number);
   bool ok = false;
-  for (uint8_t attempt = 0; attempt < 2; attempt++) {
+  for (uint8_t attempt = 0; attempt < 2 && !ok; attempt++) {
     if (attempt > 0) {
       Log(NOTIFY, "SMS: retry\n");
       vTaskDelay(pdMS_TO_TICKS(3000));
     }
     ok = smsSend(number, message);
-    if (ok) break;
-    Log(ERROR, "SMS: attempt %d failed\n", attempt + 1);
   }
   Log(ok ? NOTIFY : ERROR, "SMS: %s to %s\n", ok ? "sent" : "FAILED", number);
+  return ok;
 }
 
 /* ── GNSS ──────────────────────────────────────────────────────────────── */
 
 /** @brief Power on the GNSS receiver (AT+CGNSPWR=1). */
-static void gpsStart() {
+static bool gpsStart() {
   Log(NOTIFY, "GPS: power on\n");
-  bool ok = atCmd("AT+CGNSPWR=1", "OK", 5000);
-  _gpsEnabled = ok;
-  if (!ok) Log(ERROR, "GPS: power on failed\n");
+  const bool ok = atCmd("AT+CGNSPWR=1", 5000);
+  _gpsEnabled   = ok;
+  _gpsSuspended = false;
+  if (!ok) Log(ERROR, "GPS: power on failed (%s)\n", atResp());
+  return ok;
 }
 
 /** @brief Power off the GNSS receiver (AT+CGNSPWR=0) and clear fix flags. */
 static void gpsStop() {
   Log(NOTIFY, "GPS: power off\n");
-  atCmd("AT+CGNSPWR=0", "OK", 5000);
-  _gpsEnabled = false;
-  _gpsFix     = false;
+  atCmd("AT+CGNSPWR=0", 5000);
+  _gpsEnabled   = false;
+  _gpsSuspended = false;
+  _gpsFix       = false;
+}
+
+/**
+ * @brief Pause the GNSS receiver while a data job runs.
+ *
+ * Precaution: the SIM7070 shares its RF front end between GNSS and LTE, so
+ * the receiver is kept off for the few seconds a job takes.
+ *
+ * @return @c true if the receiver was paused (call gpsResume() afterwards).
+ */
+static bool gpsSuspend() {
+  if (!_gpsEnabled || _gpsSuspended) return false;
+  atCmd("AT+CGNSPWR=0", 5000);
+  _gpsSuspended = true;
+  return true;
+}
+
+/** @brief Undo gpsSuspend(). */
+static void gpsResume() {
+  if (!_gpsSuspended) return;
+  _gpsSuspended = false;
+  if (!atCmd("AT+CGNSPWR=1", 5000)) {
+    Log(ERROR, "GPS: resume failed (%s)\n", atResp());
+    _gpsEnabled = false;  /* gpsApplyRequest() will retry */
+    _gpsRetryAt = millis() + GPS_RETRY_MS;
+  }
+}
+
+/** @brief Apply GPSenable() requests and keep the receiver in the wanted state. */
+static void gpsApplyRequest() {
+  if (_gpsEnableRequest) {
+    _gpsEnableRequest = false;
+    _gpsWanted        = _gpsEnableValue;
+    _gpsRetryAt       = millis();
+  }
+  if (_gpsWanted && !_gpsEnabled && timeReached(_gpsRetryAt)) {
+    if (!gpsStart()) _gpsRetryAt = millis() + GPS_RETRY_MS;
+  } else if (!_gpsWanted && _gpsEnabled) {
+    gpsStop();
+  }
 }
 
 /**
@@ -672,26 +1133,26 @@ static void gpsStop() {
  * Position globals (_gpsLat etc.) are only updated when fix status == 1.
  */
 static void gpsPoll() {
-  if (!atCapture("AT+CGNSINF", 3000)) return;
+  if (!atCmd("AT+CGNSINF", 3000)) return;
   const char* p = strstr(_atRxBuf, "+CGNSINF:");
   if (!p) return;
   p += 9;
   while (*p == ' ') p++;
   p = strchr(p, ','); if (!p) return; p++;   /* skip field 1 (run status) */
-  int fixStatus = atoi(p);
+  const int fixStatus = atoi(p);
   p = strchr(p, ','); if (!p) return; p++;   /* skip fix status field */
   p = strchr(p, ','); if (!p) return; p++;   /* skip UTC time field */
-  float lat = atof(p);
+  const float lat = atof(p);
   p = strchr(p, ','); if (!p) return; p++;
-  float lon = atof(p);
+  const float lon = atof(p);
   p = strchr(p, ','); if (!p) return; p++;
-  float alt = atof(p);
+  const float alt = atof(p);
   p = strchr(p, ','); if (!p) return; p++;
-  float spd = atof(p);
+  const float spd = atof(p);
   p = strchr(p, ','); if (!p) return; p++;
-  float hdg = atof(p);
+  const float hdg = atof(p);
 
-  bool fix = (fixStatus == 1);
+  const bool fix = (fixStatus == 1);
   _gpsFix = fix;
   if (fix) {
     _gpsLat     = lat;
@@ -707,69 +1168,71 @@ static void gpsPoll() {
 
 /* ── Pushover via HTTPS ────────────────────────────────────────────────── */
 
+#define POVR_DISABLED (-1)  /**< doHTTPPushover(): Pushover is turned off in config */
+
+/** @return @c true if a Pushover result is final (delivered, or retrying cannot help). */
+static bool povrSettled(int status) {
+  return status == 200 || status == POVR_DISABLED || (status >= 400 && status < 500);
+}
+
 /**
- * @brief Send a Pushover notification over HTTPS with up to 3 attempts.
+ * @brief Send a Pushover notification over HTTPS (2 attempts).
  *
- * Skips immediately if Pushover is disabled in config.  On HTTP 4xx the
- * function does not retry (auth/client errors won't self-heal).  On
- * bearer loss between attempts, attempts reactivation.  Updates
- * _lastPovrTitle, _lastPovrOk, and _lastPovrStatus on completion.
+ * HTTP 4xx is not retried (auth/client errors won't self-heal).  Updates
+ * _lastPovrTitle, _lastPovrOk and _lastPovrStatus on completion.
  *
  * @param title   Notification title.
  * @param message Notification body.
+ * @return HTTP status (200 = delivered), POVR_DISABLED, or 0 on a modem/link failure.
  */
-static void doHTTPPushover(const char* title, const char* message) {
+static int doHTTPPushover(const char* title, const char* message) {
   if (!GetPushoverEnabled()) {
     Log(NOTIFY, "POVR: disabled\n");
     xSemaphoreTake(_mutex, portMAX_DELAY);
-    strlcpy(_lastPovrTitle,  title,     sizeof(_lastPovrTitle));
+    strlcpy(_lastPovrTitle,  title,      sizeof(_lastPovrTitle));
     _lastPovrOk = false;
     strlcpy(_lastPovrStatus, "Disabled", sizeof(_lastPovrStatus));
     xSemaphoreGive(_mutex);
-    return;
+    return POVR_DISABLED;
   }
 
   Log(NOTIFY, "POVR: sending \"%s\"\n", title);
 
   int status = 0;
-  for (uint8_t attempt = 0; attempt < 3; attempt++) {
-    if (attempt > 0) {
-      Log(NOTIFY, "POVR: retry %d/3\n", attempt + 1);
-      if (!bearerIsActive()) {
-        Log(NOTIFY, "POVR: bearer lost -- reactivating\n");
-        bearerActivate(2);
-        vTaskDelay(pdMS_TO_TICKS(2000));
-      }
+  for (uint8_t attempt = 1; attempt <= 2; attempt++) {
+    if (attempt > 1) {
+      Log(NOTIFY, "POVR: retry\n");
+      vTaskDelay(pdMS_TO_TICKS(2000));
     }
-    if (!bearerIsActive()) { Log(ERROR, "POVR: bearer not active\n"); continue; }
-    if (!shConnect())      { Log(ERROR, "POVR: HTTPS connect failed (attempt %d/3)\n", attempt + 1); continue; }
-
+    if (!bearerActivate(2)) {
+      Log(ERROR, "POVR: no data bearer\n");
+      status = 0;
+      continue;
+    }
+    if (!shConnect()) {
+      status = 0;
+      continue;
+    }
     status = shPost(title, message);
     shDisconnect();
-
-    if (status == 200) break;
-    if (status >= 400 && status < 500) {
-      Log(ERROR, "POVR: HTTP %d -- no retry\n", status);
-      break;
-    }
-    if (status > 0)
-      Log(ERROR, "POVR: HTTP %d on attempt %d\n", status, attempt + 1);
+    if (povrSettled(status)) break;
+    Log(ERROR, "POVR: attempt %d failed (HTTP %d)\n", attempt, status);
   }
 
-  bool ok = (status == 200);
+  const bool ok = (status == 200);
   char statusStr[40];
-  if (ok)
-    strlcpy(statusStr, "OK", sizeof(statusStr));
-  else
-    snprintf(statusStr, sizeof(statusStr), "FAILED (HTTP %d)", status);
+  if (ok)               strlcpy(statusStr, "OK", sizeof(statusStr));
+  else if (status == 0) strlcpy(statusStr, "FAILED (no link)", sizeof(statusStr));
+  else                  snprintf(statusStr, sizeof(statusStr), "FAILED (HTTP %d)", status);
 
-  Log(ok ? NOTIFY : ERROR, "POVR: %s \"%s\"\n", ok ? "OK" : "FAILED", title);
+  Log(ok ? NOTIFY : ERROR, "POVR: %s \"%s\"\n", ok ? "OK" : statusStr, title);
 
   xSemaphoreTake(_mutex, portMAX_DELAY);
   strlcpy(_lastPovrTitle,  title,     sizeof(_lastPovrTitle));
   _lastPovrOk = ok;
   strlcpy(_lastPovrStatus, statusStr, sizeof(_lastPovrStatus));
   xSemaphoreGive(_mutex);
+  return status;
 }
 
 /**
@@ -778,8 +1241,9 @@ static void doHTTPPushover(const char* title, const char* message) {
  * Message format: "<deviceName> Batt: XX.X% @ X.XXV RSSI: -XX dBm".
  *
  * @param isStartup @c true for the boot notification; @c false for heartbeat.
+ * @return Result of doHTTPPushover().
  */
-static void sendStatusNotify(bool isStartup) {
+static int sendStatusNotify(bool isStartup) {
   char msg[160];
   if (_rssi != 0) {
     snprintf(msg, sizeof(msg),
@@ -790,7 +1254,153 @@ static void sendStatusNotify(bool isStartup) {
       "%s Batt: %.1f%% @ %.2fV RSSI: N/A",
       _deviceName, GetCellSoC(), GetCellV());
   }
-  doHTTPPushover(isStartup ? "LTE Online - Boot" : "LTE Heartbeat", msg);
+  return doHTTPPushover(isStartup ? "LTE Online - Boot" : "LTE Heartbeat", msg);
+}
+
+/* ── Heartbeat schedule ────────────────────────────────────────────────── */
+
+/** @return Heartbeat period from config (minimum 1 minute). */
+static uint32_t hbPeriodMs() {
+  uint32_t mins = GetHeartbeatMins();
+  if (mins < 1) mins = 1;
+  return mins * 60000UL;
+}
+
+/** @return millis() at which the next heartbeat is due (follows config changes). */
+static uint32_t hbDueAt() {
+  if (_hbRetryPending) return _hbRetryAt;
+  if (!_hbEverSent)    return millis();  /* boot notice: due now */
+  return _hbLastMs + hbPeriodMs();
+}
+
+static bool hbIsDue() { return timeReached(hbDueAt()); }
+
+/** @brief Refresh the countdown shown by CellNextHeartbeatSecs(). */
+static void hbUpdateCountdown() {
+  const int32_t d = (int32_t)(hbDueAt() - millis());
+  _nextHbSecs = d > 0 ? (uint32_t)d / 1000UL : 0;
+}
+
+/**
+ * @brief Send the boot notice or heartbeat and schedule the next one.
+ *
+ * On a transient failure the retry comes after HB_RETRY_MS, doubling up to
+ * one full period.
+ *
+ * @return @c false if it failed for a transient (link) reason.
+ */
+static bool sendHeartbeat() {
+  const bool paused = gpsSuspend();
+  const int  st     = sendStatusNotify(_bootNotifyPending);
+  if (paused) gpsResume();
+
+  if (povrSettled(st)) {
+    _bootNotifyPending = false;
+    _hbEverSent        = true;
+    _hbLastMs          = millis();
+    _hbRetryPending    = false;
+    _hbFails           = 0;
+    if (st == 200) _linkFailStreak = 0;
+    return true;
+  }
+  if (_hbFails < 5) _hbFails++;
+  const uint32_t retry = umin32(HB_RETRY_MS << (_hbFails - 1), hbPeriodMs());
+  _hbRetryAt      = millis() + retry;
+  _hbRetryPending = true;
+  Log(ERROR, "Cell: heartbeat failed -- retry in %lu min\n", (unsigned long)(retry / 60000UL));
+  return false;
+}
+
+/* ── Job processing ────────────────────────────────────────────────────── */
+
+/** @return @c true if the queue holds a job that may run now (not held for back-off). */
+static bool jobsReady() {
+  if (uxQueueMessagesWaiting(_jobQueue) == 0) return false;
+  if (_jobSeq != _jobHoldSeq) return true;  /* a new job arrived since the hold was set */
+  return timeReached(_jobHoldUntil);
+}
+
+/**
+ * @brief Deliver queued jobs in order.
+ *
+ * A job that fails transiently is put back at the head of the queue and
+ * processing stops so the caller can repair the link.  The first retry is
+ * immediate (after the repair); later ones are held back JOB_RETRY_MS,
+ * doubling up to JOB_RETRY_MAX_MS.  After JOB_MAX_TRIES the job is dropped.
+ *
+ * @return @c false if a job failed for a transient reason.
+ */
+static bool processJobs() {
+  if (!jobsReady()) return true;
+  const bool paused = gpsSuspend();
+  bool ok = true;
+  CellJob job;
+  UBaseType_t n = uxQueueMessagesWaiting(_jobQueue);
+  while (n-- > 0 && xQueueReceive(_jobQueue, &job, 0) == pdTRUE) {
+    bool done = true;
+    if (job.type == JOB_PUSHOVER) done = povrSettled(doHTTPPushover(job.title, job.message));
+    else if (job.type == JOB_SMS) done = doSMSSend(job.title, job.message);
+    if (done) {
+      _linkFailStreak = 0;
+      continue;
+    }
+
+    job.tries++;
+    if (job.tries >= JOB_MAX_TRIES) {
+      Log(ERROR, "Cell: giving up on \"%s\" after %d tries\n", job.title, job.tries);
+    } else {
+      const uint32_t hold = (job.tries < 2) ? 0
+                          : umin32(JOB_RETRY_MS << (job.tries - 2), JOB_RETRY_MAX_MS);
+      _jobHoldUntil = millis() + hold;
+      _jobHoldSeq   = _jobSeq;
+      if (xQueueSendToFront(_jobQueue, &job, 0) == pdTRUE)
+        Log(NOTIFY, "Cell: \"%s\" will be retried (try %d/%d) in %lu s\n",
+            job.title, job.tries + 1, JOB_MAX_TRIES, (unsigned long)(hold / 1000UL));
+      else
+        Log(ERROR, "Cell: queue full -- \"%s\" dropped\n", job.title);
+    }
+    ok = false;
+    break;
+  }
+  if (paused) gpsResume();
+  return ok;
+}
+
+/** @return millis() at which a sleeping (duty-cycle) modem must wake. */
+static uint32_t dutyWakeAt() {
+  uint32_t t = hbDueAt();
+  if (uxQueueMessagesWaiting(_jobQueue) > 0 && (int32_t)(_jobHoldUntil - t) < 0) t = _jobHoldUntil;
+  return t;
+}
+
+/**
+ * @brief Repair the data link in place without restarting the modem.
+ *
+ * Closes any HTTPS session, cycles PDP context 0, waits for registration,
+ * re-checks the clock and brings the bearer back up.
+ *
+ * @return @c true if the bearer is active again.
+ */
+static bool linkRecover() {
+  Log(NOTIFY, "Cell: repairing data link\n");
+  setStatus("Recovering");
+  shCleanup();
+  bearerDeactivate();
+  const uint32_t t0 = millis();
+  uint8_t eps;
+  while ((eps = getEPSReg()) != 1 && eps != 5) {
+    if (millis() - t0 > 60000UL) {
+      Log(ERROR, "Cell: not registered (CEREG=%d) -- in-place repair failed\n", eps);
+      return false;
+    }
+    vTaskDelay(pdMS_TO_TICKS(2000));
+  }
+  readCSQ();
+  clockInit();
+  const bool ok = bearerActivate(3);
+  setStatus(ok ? "Connected" : "No data");
+  Log(ok ? NOTIFY : ERROR, "Cell: link repair %s\n", ok ? "OK" : "FAILED");
+  return ok;
 }
 
 /* ── Cellular task (Core 0) ────────────────────────────────────────────── */
@@ -826,340 +1436,319 @@ static const char* stateLabel(CellState s) {
  *
  * Runs forever on Core 0.  State transitions:
  *   BOOT → INIT → SET_APN → WAIT_REG → ENABLE_GPRS → CHECK_SIM → CONNECTING → CONNECTED → IDLE
- *   Any failure → ERROR → (retry) BOOT or (after 6 failures) SLEEP_WAIT
+ *   IDLE → POWER_DOWN → SLEEP_WAIT → BOOT   (duty-cycle mode, GPS off)
+ *   IDLE → IDLE                             (always-on mode, GPS on)
+ *   Any failure → ERROR → BOOT with soft restart, then power cycle; after
+ *   6 failures the modem is switched off for FAIL_SLEEP_MS.
  *
  * @param pv Unused FreeRTOS task parameter.
  */
 static void cellTask_full(void* pv) {
-  CellState  state         = CS_BOOT;
-  uint8_t    retries       = 0;
-  uint8_t    bootFailCount = 0;
-  TickType_t watchdogAt    = 0;
+  CellState state         = CS_BOOT;
+  uint8_t   retries       = 0;
+  uint8_t   bootFailCount = 0;
+  uint32_t  stateT0       = 0;
+  uint32_t  seenJobSeq    = 0;
+  uint32_t  nextLinkCheck = 0;
+  uint32_t  nextGpsPoll   = 0;
+  uint32_t  nextCsq       = 0;
 
   for (;;) {
     _cellState = state;
+    hbUpdateCountdown();
     switch (state) {
 
-      case CS_BOOT:
+      case CS_BOOT: {
         Log(NOTIFY, "Cell: booting modem\n");
-        pinMode(FONA_RST,    OUTPUT);
-        pinMode(FONA_PWRKEY, OUTPUT);
-        digitalWrite(FONA_RST, HIGH);
-        if (!atCmd("AT", "OK", 3000)) {
-          /* RST cycle: safe whether modem is on-but-hung or off */
-          Log(NOTIFY, "Cell: no response -- RST cycle\n");
-          digitalWrite(FONA_RST, LOW);
-          vTaskDelay(pdMS_TO_TICKS(500));
-          digitalWrite(FONA_RST, HIGH);
-          vTaskDelay(pdMS_TO_TICKS(8000));
-          if (!atCmd("AT", "OK", 3000)) {
-            Log(NOTIFY, "Cell: RST no response -- PWRKEY power on\n");
-            fona.powerOn(FONA_PWRKEY);
-            vTaskDelay(pdMS_TO_TICKS(8000));
-          } else {
-            Log(NOTIFY, "Cell: modem up after RST\n");
-            _lteOn = true; _radioRestarted = true;
-          }
-        } else {
-          Log(NOTIFY, "Cell: modem already on\n");
-          _lteOn = true; _radioRestarted = true;
+        setStatus("Starting");
+        modemPinsIdle();
+        bool up = modemProbe();
+        if (up && _restartLevel == 1) {
+          Log(NOTIFY, "Cell: soft restart (AT+CFUN=1,1)\n");
+          up = modemSoftRestart();
+        } else if (up && _restartLevel >= 2) {
+          Log(NOTIFY, "Cell: power cycling modem\n");
+          _modemKnownOff = modemPowerOff();
+          vTaskDelay(pdMS_TO_TICKS(3000));
+          up = modemProbe();  /* still on if the power-off did not take */
         }
-        state = CS_INIT;
+        _restartLevel = 0;
+        if (!up && !_modemKnownOff) {
+          /* On but hung, or off: RST is harmless if off and clears a hang. */
+          Log(NOTIFY, "Cell: no response -- RST pulse\n");
+          modemResetPulse();
+          up = modemWaitReady(10000);
+        }
+        if (!up) {
+          Log(NOTIFY, "Cell: PWRKEY power on\n");
+          fona.powerOn(FONA_PWRKEY);
+          up = modemWaitReady(15000);
+        }
+        _modemKnownOff = false;
+        if (!up) {
+          Log(ERROR, "Cell: modem not responding\n");
+          state = CS_ERROR;
+          break;
+        }
+        Log(NOTIFY, "Cell: modem responding at %lu baud\n", (unsigned long)_baud);
+        _lteOn  = true;
+        retries = 0;
+        state   = CS_INIT;
         break;
+      }
 
       case CS_INIT:
-        /* Baud negotiation: if stored AT+IPR=230400 was never applied yet,
-           modem may still be at 115200 after a PWRKEY cold start. */
-        if (!atCmd("AT", "OK", 500)) {
-          Serial1.begin(115200, SERIAL_8N1, RXD2, TXD2);
-          if (atCmd("AT", "OK", 1000)) {
-            Log(NOTIFY, "Cell: modem at 115200 -- upgrading to 230400\n");
-            atCmd("AT+IPR=230400", "OK", 2000);
-            vTaskDelay(pdMS_TO_TICKS(50));
-          }
-          Serial1.begin(230400, SERIAL_8N1, RXD2, TXD2);
+        if (!fona.begin(Serial1)) {  /* AT handshake + ATE0 */
+          Log(ERROR, "Cell: modem init failed (attempt %d/3)\n", retries + 1);
+          if (++retries >= 3) { state = CS_ERROR; break; }
+          modemSoftRestart();
+          break;
         }
-        if (fona.begin(Serial1)) {
-          Log(NOTIFY, "Cell: modem OK\n");
-          _lteOn = true;
-          if (!_radioRestarted) {
-            /* First init: persist LTE-only mode and apply via CFUN=1,1 RST */
-            fona.sendCheckReply(F("AT+CNMP=38"), F("OK"), 2000);
-            fona.sendCheckReply(F("AT+CMNB=3"),  F("OK"), 2000);
-            Log(NOTIFY, "Cell: LTE mode saved -- RST cycle\n");
-            _radioRestarted = true; _lteOn = false;
-            while (Serial1.available()) Serial1.read();
-            digitalWrite(FONA_RST, LOW);
-            vTaskDelay(pdMS_TO_TICKS(1000));
-            digitalWrite(FONA_RST, HIGH);
-            vTaskDelay(pdMS_TO_TICKS(6000));
-            state = CS_INIT;
-          } else {
-            Log(NOTIFY, "Cell: LTE Cat-M1+NB-IoT active\n");
-            atCmd("AT+CMEE=2", "OK", 2000);
-            retries = 0; state = CS_SET_APN;
-          }
-        } else {
-          Log(ERROR, "Cell: modem not found (attempt %d/3)\n", retries + 1);
-          if (++retries > 3) { state = CS_ERROR; break; }
-          digitalWrite(FONA_RST, LOW);
+        _lteOn = true;
+        atCmd("AT+CMEE=2", 2000);
+        /* Let the modem finish starting (SIM ready) before reading its settings */
+        for (uint8_t i = 0; i < 15; i++) {
+          if (atCmd("AT+CPIN?", 2000) && strstr(_atRxBuf, "READY")) break;
           vTaskDelay(pdMS_TO_TICKS(1000));
-          digitalWrite(FONA_RST, HIGH);
-          vTaskDelay(pdMS_TO_TICKS(4000));
         }
+        /* GNSS and LTE share one radio on the SIM7070: with GNSS on, LTE cannot
+           search (CSQ stays 99). GPS is switched back on once online. */
+        atCmd("AT+CGNSPWR=0", 5000);
+        _gpsEnabled = false;
+        if (!lteModeOk()) {
+          if (!_modeWritten) {
+            /* NVRAM settings: written once, applied by a restart */
+            Log(NOTIFY, "Cell: saving LTE-only Cat-M1/NB-IoT mode -- restarting modem\n");
+            if (!atCmd("AT+CNMP=38", 5000)) Log(ERROR, "Cell: AT+CNMP=38 -> %s\n", atResp());
+            if (!atCmd("AT+CMNB=3", 5000))  Log(ERROR, "Cell: AT+CMNB=3 -> %s\n", atResp());
+            _modeWritten = true;
+            modemSoftRestart();
+            break;  /* re-run CS_INIT */
+          }
+          Log(ERROR, "Cell: LTE mode not confirmed -- continuing\n");
+        }
+        atCmd("AT+CTZU=1", 2000);  /* before attach, so network time (NITZ) is applied */
+        Log(NOTIFY, "Cell: LTE Cat-M1+NB-IoT configured\n");
+        retries = 0;
+        state   = CS_SET_APN;
         break;
 
       case CS_SET_APN: {
-        char ccid[32] = {0};
-        int len = fona.getSIMCCID(ccid);
-        if (len > 0 && strncmp(ccid, "ERROR", 5) != 0) {
-          ccid[len] = '\0';
-          xSemaphoreTake(_mutex, portMAX_DELAY);
-          strlcpy(_simCCID, ccid, sizeof(_simCCID));
-          xSemaphoreGive(_mutex);
-          Log(NOTIFY, "SIM CCID: %s\n", ccid);
-        } else {
-          Log(ERROR, "SIM CCID: not ready (len=%d val=%s)\n", len, ccid);
+        if (!(atCmd("AT+CPIN?", 5000) && strstr(_atRxBuf, "READY"))) {
+          /* SIM can take a few seconds after a restart */
+          Log(ERROR, "Cell: SIM not ready (%s)\n", atResp());
+          if (++retries > 10) { setStatus("SIM error"); state = CS_ERROR; break; }
+          vTaskDelay(pdMS_TO_TICKS(2000));
+          break;
         }
+        readCCID();
         Log(NOTIFY, "Cell: setting APN hologram\n");
-        fona.setNetworkSettings(F("hologram"));
-        vTaskDelay(pdMS_TO_TICKS(1000));
-        atCapture("AT+CPIN?", 5000);
-        atCapture("AT+CFUN?", 2000);
-        {
-          uint8_t eps = getEPSReg();
-          if (eps != 1 && eps != 5) {
-            /* Only trigger auto-scan if not already registered;
-               COPS=0 while registered causes a deregister+rescan cycle. */
-            atCmd("AT+COPS=0", "OK", 10000);
-            Log(NOTIFY, "Cell: operator search started\n");
-          } else {
-            Log(NOTIFY, "Cell: already registered (CEREG=%d) -- skip COPS=0\n", eps);
-          }
+        fona.setNetworkSettings(F("hologram"));  /* AT+CGDCONT=1,"IP","hologram" */
+        if (!atCmd("AT+CNCFG=0,1,\"hologram\"", 3000))
+          Log(LOG, "Cell: AT+CNCFG not applied (%s)\n", atResp());
+        /* AT+COPS=0 forces a deregister + full rescan (it dropped a working
+           registration before). Only send it if the modem is NOT already in
+           automatic operator mode; "+COPS: 0" means it is. */
+        if (atCmd("AT+COPS?", 3000) && !strstr(_atRxBuf, "+COPS: 0")) {
+          Log(NOTIFY, "Cell: %s -- switching to automatic operator selection\n", atResp());
+          atCmd("AT+COPS=0", 60000);
         }
-        retries = 0; state = CS_WAIT_REG;
+        retries = 0;
+        stateT0 = millis();
+        state   = CS_WAIT_REG;
         break;
       }
 
       case CS_WAIT_REG: {
-        uint8_t eps = getEPSReg();
-        uint8_t csq = readCSQ();
-        if (retries % 10 == 0) {
-          Log(NOTIFY, "Cell: CEREG=%d  CSQ=%d  RSSI=%s  (attempt %d/45)\n",
-              eps, csq, csq == 99 ? "no signal" : String((int)_rssi).c_str(), retries + 1);
-          atCapture("AT+CFUN?", 2000);
-          atCapture("AT+CPIN?", 2000);
-          atCapture("AT+COPS?", 3000);
-        } else {
-          Log(NOTIFY, "Cell: CEREG=%d  CSQ=%d\n", eps, csq);
+        const uint8_t eps = getEPSReg();
+        const uint8_t csq = readCSQ();
+        /* Registered is enough: the SIM7070 can report CSQ=99 while registered
+           on Cat-M1 (seen in the field), and waiting on it lost a good link. */
+        if (eps == 1 || eps == 5) {
+          Log(NOTIFY, "Cell: LTE registered (%s, CSQ=%d) after %lu s\n",
+              eps == 5 ? "roaming" : "home", csq,
+              (unsigned long)((millis() - stateT0) / 1000UL));
+          retries = 0;
+          state   = CS_ENABLE_GPRS;
+          break;
         }
-        if ((eps == 1 || eps == 5) && csq != 99) {
-          Log(NOTIFY, "Cell: LTE registered (%s)\n", eps == 5 ? "roaming" : "home");
-          retries = 0; state = CS_ENABLE_GPRS;
-        } else if (++retries > 45) {
-          Log(ERROR, "Cell: registration timed out -- check antenna\n");
-          setStatus("No signal"); state = CS_ERROR;
-        } else {
-          setStatus("Searching...");
-          vTaskDelay(pdMS_TO_TICKS(2000));
+        if (millis() - stateT0 > REG_TIMEOUT_MS) {
+          Log(ERROR, "Cell: registration timed out (CEREG=%d CSQ=%d)\n", eps, csq);
+          logRegDiag();
+          setStatus("No signal");
+          state = CS_ERROR;
+          break;
         }
+        if (retries++ % 10 == 0) {
+          Log(NOTIFY, "Cell: CEREG=%d  CSQ=%d  (%lu s)\n", eps, csq,
+              (unsigned long)((millis() - stateT0) / 1000UL));
+          if (atCmd("AT+COPS?", 3000)) Log(LOG, "Cell: %s\n", atResp());
+        }
+        setStatus("Searching...");
+        vTaskDelay(pdMS_TO_TICKS(2000));
         break;
       }
 
-      case CS_ENABLE_GPRS: {
+      case CS_ENABLE_GPRS:
         Log(NOTIFY, "Cell: initialising clock and data bearer\n");
         clockInit();
-        bool bearerOk = bearerActivate(5);
-        Log(bearerOk ? NOTIFY : ERROR, "Cell: bearer %s\n",
-            bearerOk ? "active" : "FAILED");
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        if (!bearerActivate(4)) {
+          Log(ERROR, "Cell: bearer FAILED\n");
+          setStatus("No data");
+          state = CS_ERROR;
+          break;
+        }
         state = CS_CHECK_SIM;
         break;
-      }
 
       case CS_CHECK_SIM:
         logModemDiag();
-        retries = 0; state = CS_CONNECTING;
+        retries = 0;
+        state   = CS_CONNECTING;
         break;
 
-      case CS_CONNECTING: {
+      case CS_CONNECTING:
         if (bearerIsActive()) {
           _lteConnected = true;
           setStatus("Connected");
           Log(NOTIFY, "Cell: data bearer confirmed\n");
-          watchdogAt = xTaskGetTickCount();
-          retries = 0; state = CS_CONNECTED;
-        } else {
-          Log(ERROR, "Cell: bearer not active -- retrying\n");
-          if (++retries > 3) {
-            _lteConnected = false; setStatus("No network"); state = CS_ERROR;
-          } else {
-            bearerActivate(2); vTaskDelay(pdMS_TO_TICKS(3000));
-          }
+          state = CS_CONNECTED;
+        } else if (++retries > 2 || !bearerActivate(2)) {
+          Log(ERROR, "Cell: bearer lost during connect\n");
+          setStatus("No network");
+          state = CS_ERROR;
         }
         break;
-      }
 
-      case CS_CONNECTED: {
-        bootFailCount = 0;
-        CellJob job;
-        while (xQueueReceive(_jobQueue, &job, 0) == pdTRUE) {
-          if (job.type == JOB_PUSHOVER) doHTTPPushover(job.title, job.message);
-          if (job.type == JOB_SMS)      doSMSSend(job.title, job.message);
-        }
-        sendStatusNotify(_firstConnect);
-        _firstConnect = false;
-        retries = 0; state = CS_IDLE;
+      case CS_CONNECTED:
+        bootFailCount   = 0;
+        _linkFailStreak = 0;
+        _lteConnected   = true;
+        nextLinkCheck   = millis() + BEARER_CHECK_MS;
+        nextGpsPoll     = millis();
+        nextCsq         = millis() + CSQ_POLL_MS;
+        state = CS_IDLE;
         break;
-      }
 
       case CS_IDLE: {
-        /* Apply any pending GPS enable/disable request */
-        if (_gpsEnableRequest) {
-          _gpsEnableRequest = false;
-          if (_gpsEnableValue) gpsStart();
-          else                 gpsStop();
-        }
+        gpsApplyRequest();
 
-        /* Drain any jobs queued since CS_CONNECTED */
-        {
-          CellJob job;
-          while (xQueueReceive(_jobQueue, &job, 0) == pdTRUE) {
-            if (job.type == JOB_PUSHOVER) doHTTPPushover(job.title, job.message);
-            if (job.type == JOB_SMS)      doSMSSend(job.title, job.message);
+        seenJobSeq = _jobSeq;
+        bool linkOk = processJobs();
+        if (linkOk && hbIsDue()) linkOk = sendHeartbeat();
+
+        if (!linkOk) {
+          if (++_linkFailStreak >= LINK_FAIL_LIMIT) {
+            Log(ERROR, "Cell: %d failed deliveries -- restarting modem\n", _linkFailStreak);
+            _linkFailStreak = 0;
+            state = CS_ERROR;
+            break;
           }
+          if (!linkRecover()) { state = CS_ERROR; break; }
+          break;  /* stay in CS_IDLE: retry pending work now */
         }
 
-        if (!_gpsEnabled) {
-          readCSQ();
+        if (!_gpsWanted) {  /* duty-cycle mode: work done -> modem off */
           state = CS_POWER_DOWN;
           break;
         }
 
-        /* GPS active: stay awake; poll position, drain jobs, verify bearer */
-        {
-          unsigned long nextBearerCheck = millis() + 60000UL;
-          unsigned long nextGpsPoll     = millis();
-
-          for (;;) {
-            if (_gpsEnableRequest) {
-              _gpsEnableRequest = false;
-              if (_gpsEnableValue) { gpsStart(); }
-              else { gpsStop(); state = CS_POWER_DOWN; break; }
-            }
-
-            CellJob j;
-            while (xQueueReceive(_jobQueue, &j, 0) == pdTRUE) {
-              if (j.type == JOB_PUSHOVER) doHTTPPushover(j.title, j.message);
-              if (j.type == JOB_SMS)      doSMSSend(j.title, j.message);
-            }
-
-            if ((long)(millis() - nextBearerCheck) >= 0) {
-              if (!bearerIsActive()) {
-                Log(NOTIFY, "Cell: bearer dropped -- reactivating\n");
-                bearerActivate(3);
-              }
-              nextBearerCheck = millis() + 60000UL;
-            }
-
-            if ((long)(millis() - nextGpsPoll) >= 0) {
-              gpsPoll();
-              nextGpsPoll = millis() + 10000UL;
-            }
-
-            readCSQ();
-            vTaskDelay(pdMS_TO_TICKS(5000));
+        /* Always-on mode housekeeping */
+        if (timeReached(nextLinkCheck)) {
+          nextLinkCheck = millis() + BEARER_CHECK_MS;
+          if (!isRegistered() || !bearerIsActive()) {
+            Log(NOTIFY, "Cell: registration/bearer lost -- repairing\n");
+            if (!linkRecover()) { state = CS_ERROR; break; }
           }
+        }
+        if (_gpsEnabled && !_gpsSuspended && timeReached(nextGpsPoll)) {
+          gpsPoll();
+          nextGpsPoll = millis() + GPS_POLL_MS;
+        }
+        if (timeReached(nextCsq)) {
+          readCSQ();
+          nextCsq = millis() + CSQ_POLL_MS;
+        }
+
+        /* Idle up to 1 s; an empty queue wakes at once when a job arrives. */
+        if (uxQueueMessagesWaiting(_jobQueue) == 0) {
+          CellJob peek;
+          xQueuePeek(_jobQueue, &peek, pdMS_TO_TICKS(1000));
+        } else {
+          vTaskDelay(pdMS_TO_TICKS(1000));  /* held job: don't spin */
         }
         break;
       }
 
-      case CS_POWER_DOWN: {
+      case CS_POWER_DOWN:
         _lteConnected  = false;
         _wakeRequested = false;
-        CellJob lateJob;
-        while (xQueueReceive(_jobQueue, &lateJob, 0) == pdTRUE) {
-          if (lateJob.type == JOB_PUSHOVER) doHTTPPushover(lateJob.title, lateJob.message);
-          if (lateJob.type == JOB_SMS)      doSMSSend(lateJob.title, lateJob.message);
+        if (_jobSeq != seenJobSeq || _gpsEnableRequest) {
+          /* A job or GPS request arrived after the last pass: handle it first. */
+          _lteConnected = true;
+          state = CS_IDLE;
+          break;
         }
         Log(NOTIFY, "Cell: powering down\n");
-        while (Serial1.available()) Serial1.read();
-        Serial1.println("AT+CPOWD=1");
-        {
-          char buf[64] = {0};
-          size_t n = 0;
-          unsigned long t0 = millis();
-          while (millis() - t0 < 8000) {
-            while (Serial1.available() && n < sizeof(buf) - 1)
-              buf[n++] = (char)Serial1.read();
-            if (strstr(buf, "DOWN")) {
-              Log(NOTIFY, "Cell: AT power down confirmed\n");
-              break;
-            }
-            vTaskDelay(pdMS_TO_TICKS(200));
-          }
-          if (!strstr(buf, "DOWN")) {
-            Log(ERROR, "Cell: no DOWN -- PWRKEY force off\n");
-            digitalWrite(FONA_PWRKEY, LOW);
-            vTaskDelay(pdMS_TO_TICKS(1200));
-            digitalWrite(FONA_PWRKEY, HIGH);
-            vTaskDelay(pdMS_TO_TICKS(1000));
-          }
-        }
+        if (_gpsEnabled) gpsStop();
+        _modemKnownOff = modemPowerOff();
         _lteOn = false;
         setStatus("Sleeping");
-        Log(NOTIFY, "Cell: modem off -- sleeping %u min\n", GetHeartbeatMins());
         state = CS_SLEEP_WAIT;
         break;
-      }
 
       case CS_SLEEP_WAIT: {
-        unsigned long sleepMs = (unsigned long)GetHeartbeatMins() * 60UL * 1000UL;
-        Log(NOTIFY, "Cell: sleeping %u min\n", GetHeartbeatMins());
-        unsigned long elapsed = 0;
-        while (elapsed < sleepMs) {
-          _nextHbSecs = (sleepMs - elapsed) / 1000UL;
-          if (_wakeRequested) {
-            Log(NOTIFY, "Cell: on-demand wake (pending notification)\n");
-            break;
-          }
-          unsigned long chunk = (sleepMs - elapsed < 10000UL)
-                                 ? (sleepMs - elapsed) : 10000UL;
-          vTaskDelay(pdMS_TO_TICKS(chunk));
-          elapsed += chunk;
+        uint32_t wakeAt = _failSleep ? _failSleepUntil : dutyWakeAt();
+        int32_t  left   = (int32_t)(wakeAt - millis());
+        Log(NOTIFY, "Cell: modem off -- next wake in %ld min\n",
+            left > 0 ? (long)((left + 59999L) / 60000L) : 0L);
+        for (;;) {
+          hbUpdateCountdown();
+          wakeAt = _failSleep ? _failSleepUntil : dutyWakeAt();
+          left   = (int32_t)(wakeAt - millis());
+          if (left <= 0)      { Log(NOTIFY, "Cell: scheduled wake\n"); break; }
+          if (_wakeRequested) { Log(NOTIFY, "Cell: on-demand wake (job queued)\n"); break; }
+          if (_gpsEnableRequest && _gpsEnableValue) { Log(NOTIFY, "Cell: wake for GPS\n"); break; }
+          vTaskDelay(pdMS_TO_TICKS(left < 500 ? left : 500));
         }
-        _nextHbSecs = 0;
-        if (elapsed >= sleepMs)
-          Log(NOTIFY, "Cell: scheduled wake after %u min\n", GetHeartbeatMins());
-        retries = 0; state = CS_BOOT;
+        _failSleep = false;
+        retries    = 0;
+        state      = CS_BOOT;
         break;
       }
 
       case CS_WATCHDOG:  /* fall through */
 
-      case CS_ERROR:
-        _lteOn = false; _lteConnected = false;
-        _gpsEnabled = false; _gpsFix = false;
+      case CS_ERROR: {
+        _lteConnected = false;
+        _gpsEnabled   = false;  /* receiver state is lost with the restart; */
+        _gpsSuspended = false;  /* _gpsWanted brings it back once online    */
+        _gpsFix       = false;
         bootFailCount++;
         if (bootFailCount >= 6) {
-          Log(ERROR, "Cell: %d boot failures -- sleeping\n", bootFailCount);
-          setStatus("Boot failed"); bootFailCount = 0; retries = 0;
+          const uint32_t pause = umin32(FAIL_SLEEP_MS, hbPeriodMs());
+          Log(ERROR, "Cell: %d consecutive failures -- modem off for %lu min\n",
+              bootFailCount, (unsigned long)(pause / 60000UL));
+          setStatus("Boot failed");
+          _modemKnownOff  = modemProbe() ? modemPowerOff() : false;
+          _lteOn          = false;
+          bootFailCount   = 0;
+          _wakeRequested  = false;
+          _failSleep      = true;
+          _failSleepUntil = millis() + pause;
           state = CS_SLEEP_WAIT;
-        } else if (bootFailCount == 3) {
-          Log(ERROR, "Cell: 3 failures -- PWRKEY modem reset (attempt %d/6)\n", bootFailCount);
-          setStatus("Modem reset");
-          digitalWrite(FONA_PWRKEY, LOW);
-          vTaskDelay(pdMS_TO_TICKS(1500));
-          digitalWrite(FONA_PWRKEY, HIGH);
-          vTaskDelay(pdMS_TO_TICKS(3000));
-          retries = 0; state = CS_BOOT;
-        } else {
-          Log(ERROR, "Cell: error (attempt %d/6) -- retry in 60s\n", bootFailCount);
-          setStatus("Error");
-          vTaskDelay(pdMS_TO_TICKS(60000));
-          retries = 0; state = CS_BOOT;
+          break;
         }
+        _restartLevel = (bootFailCount >= 3) ? 2 : 1;
+        const uint32_t backoff = (uint32_t)bootFailCount * 10000UL;
+        Log(ERROR, "Cell: error (%d/6) -- %s in %lu s\n", bootFailCount,
+            _restartLevel == 2 ? "power cycle" : "modem restart", (unsigned long)(backoff / 1000UL));
+        setStatus("Error");
+        vTaskDelay(pdMS_TO_TICKS(backoff));
+        retries = 0;
+        state   = CS_BOOT;
         break;
+      }
     }
   }
 }
@@ -1168,36 +1757,50 @@ static void cellTask(void* p) { cellTask_full(p); }
 
 /* ── Public API ────────────────────────────────────────────────────────── */
 
-/** @brief Create queue/mutex, start Serial1, and pin the cellular task to Core 0. */
+/** @brief Create queue/mutex, release modem pins, start Serial1, and pin the cellular task to Core 0. */
 void CellTaskStart() {
   _mutex    = xSemaphoreCreateMutex();
   _jobQueue = xQueueCreate(JOB_QUEUE_LEN, sizeof(CellJob));
+  modemPinsIdle();
   Serial1.setRxBufferSize(1024);
-  Serial1.begin(230400, SERIAL_8N1, RXD2, TXD2);
+  Serial1.begin(CELL_BAUD, SERIAL_8N1, RXD2, TXD2);
+  _baud = CELL_BAUD;
   extern String GetUniqueName();
   strlcpy(_deviceName, GetUniqueName().c_str(), sizeof(_deviceName));
   xTaskCreatePinnedToCore(cellTask, "cell", 8192, NULL, 1, NULL, 0);
   Log(NOTIFY, "Cell task started on core 0 -- device: %s\n", _deviceName);
 }
 
-/** @brief Queue a Pushover job (non-blocking).  Wakes the modem if sleeping. */
-bool Pushover(const char* title, const char* message) {
-  CellJob job;
-  job.type = JOB_PUSHOVER;
-  strlcpy(job.title,   title,   sizeof(job.title));
-  strlcpy(job.message, message, sizeof(job.message));
+/** @brief Queue a job (non-blocking) and wake the modem if it is not online. */
+static bool enqueueJob(uint8_t type, const char* a, const char* b, const char* tag) {
+  if (!_jobQueue) return false;
+  CellJob job = {};
+  job.type = type;
+  strlcpy(job.title,   a ? a : "", sizeof(job.title));
+  strlcpy(job.message, b ? b : "", sizeof(job.message));
   if (xQueueSend(_jobQueue, &job, 0) != pdTRUE) {
-    Log(ERROR, "POVR: queue full\n");
+    Log(ERROR, "%s: queue full\n", tag);
     return false;
   }
+  _jobSeq = _jobSeq + 1;
   if (!_lteConnected) {
     _wakeRequested = true;
-    Log(NOTIFY, "POVR: queued, waking modem\n");
+    Log(NOTIFY, "%s: queued, waking modem\n", tag);
   }
   return true;
 }
 
-/** @brief Request GPS receiver enable/disable (applied in CS_IDLE). */
+/** @brief Queue a Pushover job (non-blocking).  Wakes the modem if sleeping. */
+bool Pushover(const char* title, const char* message) {
+  return enqueueJob(JOB_PUSHOVER, title, message, "POVR");
+}
+
+/** @brief Queue an SMS job (non-blocking).  Wakes the modem if sleeping. */
+bool SendTextMsg(const char* number, const char* message) {
+  return enqueueJob(JOB_SMS, number, message, "SMS");
+}
+
+/** @brief Request GPS receiver enable/disable (applied in CS_IDLE; wakes a sleeping modem). */
 void GPSenable(bool on) {
   _gpsEnableValue   = on;
   _gpsEnableRequest = true;
@@ -1248,20 +1851,6 @@ String GPSlonString() { return _gpsFix ? String(_gpsLon, 6) : "N/A"; }
 void CellularDisplay() {
   Log(LOG, "LTE: %s | Conn: %d | RSSI: %d dBm | %s\n",
     _lteOn ? "ON" : "OFF", (int)_lteConnected, (int)_rssi, _statusStr);
-}
-
-/** @brief Queue an SMS job (non-blocking).  Wakes the modem if sleeping. */
-bool SendTextMsg(const char* number, const char* message) {
-  CellJob job;
-  job.type = JOB_SMS;
-  strlcpy(job.title,   number,  sizeof(job.title));
-  strlcpy(job.message, message, sizeof(job.message));
-  if (xQueueSend(_jobQueue, &job, 0) != pdTRUE) {
-    Log(ERROR, "SMS: queue full\n");
-    return false;
-  }
-  if (!_lteConnected) _wakeRequested = true;
-  return true;
 }
 
 /** @brief Retrieve the last Pushover title and outcome (mutex-protected). */

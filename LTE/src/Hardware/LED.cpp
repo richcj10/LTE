@@ -6,6 +6,7 @@
  * the state machine; it must be called from the main loop every iteration.
  */
 #include "LED.h"
+#include <Arduino.h>
 #include <FastLED.h>
 #include "Define.h"
 
