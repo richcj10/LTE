@@ -35,9 +35,22 @@
 #define RS485_INP_GPS_LON_DEG   12  /**< Longitude integer degrees */
 #define RS485_INP_GPS_LON_DEC   13  /**< Longitude fractional part × 10 000 */
 #define RS485_INP_GPS_SPEED     14  /**< Speed × 10 km/h */
+#define RS485_INP_ALERT_FREE    15  /**< Free cellular job-queue slots (0–8); an alert needs 1 per destination */
+#define RS485_INP_ALERT_STAT_0  16  /**< First of 16 per-source alert status regs (source 1 → 16, … 16 → 31) */
+#define RS485_ALERT_SOURCES     16  /**< Alert source IDs 1..16 */
 /** @} */
 
-#define RS485_DEVICE_VERSION    2   /**< Increment when the register layout changes */
+/** @defgroup rs485_alert_state Alert status register: (seq & 0xFF) << 8 | state
+ *  @{
+ */
+#define RS485_ALERT_NONE        0   /**< Nothing received from this source since boot */
+#define RS485_ALERT_QUEUED      1   /**< Accepted, waiting for / being sent by the modem */
+#define RS485_ALERT_SENT        2   /**< Every requested destination delivered */
+#define RS485_ALERT_FAILED      3   /**< At least one destination failed after all retries */
+#define RS485_ALERT_REJECTED    4   /**< Not queued: queue full, empty message, or SMS with no number set */
+/** @} */
+
+#define RS485_DEVICE_VERSION    3   /**< Increment when the register layout changes */
 #define RS485_DEVICE_ID         3   /**< Device type code: LTE-Monitor */
 
 /** @defgroup rs485_holding Holding Registers — master can read/write
@@ -46,6 +59,17 @@
 #define RS485_HOLD_FLAGS        0   /**< Bit 0: serial debug enable (1 = on) */
 #define RS485_HOLD_MSG_0        1   /**< First of 20 message registers (40 chars total) */
 #define RS485_HOLD_MSG_LEN     20   /**< Number of message registers; high byte = char[2n], low byte = char[2n+1] */
+
+/* Alert mailbox: written by a master with ONE FC16 (Modbus address = index + 1,
+   because address 0 is the slave ID).  Indices 24..82 = addresses 25..83 = 59 regs. */
+#define RS485_HOLD_ALERT_SEQ    24  /**< Non-zero, new value per alert; written last-in-frame is fine (FC16 is atomic). Slave clears to 0 */
+#define RS485_HOLD_ALERT_SRC    25  /**< Source ID 1..16 (selects the status register) */
+#define RS485_HOLD_ALERT_DEST   26  /**< Bit 0 = Pushover, bit 1 = SMS, bit 2 = Email; 0 = Pushover only */
+#define RS485_HOLD_ALERT_TITLE  27  /**< 8 regs = 16 chars, high byte first; blank → "RS485 device N" */
+#define RS485_HOLD_ALERT_TITLE_LEN 8
+#define RS485_HOLD_ALERT_MSG    35  /**< 48 regs = 96 chars, high byte first; 0 byte ends the text */
+#define RS485_HOLD_ALERT_MSG_LEN  48
+#define RS485_HOLD_COUNT        83  /**< User holding regs used (build flag MODBUSBL_MAX_HOLDING must be ≥ 84) */
 /** @} */
 
 /** @defgroup rs485_coils Coils — master can read/write
@@ -80,6 +104,8 @@ void RS485setup();
  * 4. Call modbus.update() to process one pending master request.
  * 5. Detect master writes and emit descriptive event-log entries.
  * 6. On rising edge of COIL_SEND_MSG, decode the message registers and queue a Pushover notification.
+ * 6b. If the alert mailbox sequence register is non-zero, queue the alert (Pushover and/or SMS)
+ *     and report its delivery in the per-source status input register.
  * 7. Apply the serial-debug flag from holding register 0.
  *
  * Call from the main loop every RS485_UPDATE_LOOP ms.

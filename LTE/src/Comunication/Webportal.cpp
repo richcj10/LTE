@@ -39,6 +39,14 @@ static char     jsonType         = 1;
 static unsigned long lastWebTime = 0;
 static int      webInterval      = 500;
 static bool     pendingPushoverTest = false;
+static bool     pendingSmsDiag      = false;
+static bool     pendingSmsTest      = false;
+static char     smsTestTo[24];
+static char     smsTestText[128];
+static bool     pendingEmailDiag    = false;
+static bool     pendingEmailTest    = false;
+static char     emailTestSubj[48];
+static char     emailTestText[128];
 
 /* ── WebSocket helpers ──────────────────────────────────────────────────── */
 
@@ -167,6 +175,8 @@ static void handleApiBattery(AsyncWebServerRequest* req) {
     doc["volt"]  = GetCellV();
     doc["rate"]  = GetCellRate();
     doc["mode"]  = GetPowerModeString();
+    doc["vin"]     = GetSupplyV();
+    doc["senseMv"] = GetSenseMv();
     doc["alert"] = GetCellAlert();
     sendJson(req, doc);
 }
@@ -219,12 +229,22 @@ static void handleApiReboot(AsyncWebServerRequest* req) {
 
 /* ── Config: Pushover ───────────────────────────────────────────────────── */
 
-/** @brief GET /config/pushover — return current Pushover credentials. */
+/** Shown in place of a saved secret; posting it back keeps the saved value. */
+static const char SECRET_MASK[] = "********";
+
+/** @return @p posted, or @p current if the field was left blank or still masked. */
+static String keepIfMasked(const char* posted, const String& current) {
+    if (!posted || !posted[0] || strcmp(posted, SECRET_MASK) == 0) return current;
+    return String(posted);
+}
+
+/** @brief GET /config/pushover — report which credentials are set (never their values). */
 static void handleGetPushover(AsyncWebServerRequest* req) {
     JsonDocument doc;
+    /* Never send the secrets back: a saved value shows as the mask. */
     doc["enabled"] = (GetPushoverEnabled() == 1);
-    doc["token"]   = GetPushoverToken();
-    doc["userKey"] = GetPushoverUserKey();
+    doc["token"]   = GetPushoverToken().length()   ? SECRET_MASK : "";
+    doc["userKey"] = GetPushoverUserKey().length() ? SECRET_MASK : "";
     sendJson(req, doc);
 }
 
@@ -239,8 +259,8 @@ static void handlePostPushover(AsyncWebServerRequest* req, uint8_t* data, size_t
         return;
     }
     unsigned char enabled = body["enabled"] | GetPushoverEnabled();
-    String token   = body["token"]   | GetPushoverToken();
-    String userKey = body["userKey"] | GetPushoverUserKey();
+    String token   = keepIfMasked(body["token"]   | "", GetPushoverToken());
+    String userKey = keepIfMasked(body["userKey"] | "", GetPushoverUserKey());
     SetPushoverConfig(enabled, token.c_str(), userKey.c_str());
     req->send(200, "application/json", "{\"ok\":true}");
 }
@@ -256,16 +276,17 @@ static void handleTestPushover(AsyncWebServerRequest* req) {
     req->send(200, "application/json", "{\"ok\":true}");
 }
 
-/** @brief GET /config/cellular — return current heartbeat interval in minutes. */
+/** @brief GET /config/cellular — return heartbeat interval (minutes) and RS485-alert SMS number. */
 static void handleGetCellConfig(AsyncWebServerRequest* req) {
     JsonDocument doc;
     doc["heartbeatMins"] = GetHeartbeatMins();
+    doc["smsNumber"]     = GetSMSNumber();
     sendJson(req, doc);
 }
 
 /**
  * @brief POST /config/cellular — update the heartbeat interval.
- * @param data Request body JSON: @c {"heartbeatMins": <uint>}.
+ * @param data Request body JSON: @c {"heartbeatMins": <uint>, "smsNumber": "<+1...>"} (both optional).
  */
 static void handlePostCellConfig(AsyncWebServerRequest* req, uint8_t* data, size_t len, size_t, size_t) {
     JsonDocument body;
@@ -276,6 +297,181 @@ static void handlePostCellConfig(AsyncWebServerRequest* req, uint8_t* data, size
     unsigned int mins = body["heartbeatMins"] | GetHeartbeatMins();
     if (mins < 1) mins = 1;
     SetHeartbeatMins(mins);
+    // smsNumber is optional: absent = keep, "" = clear (RS485 SMS alerts disabled).
+    if (body["smsNumber"].is<const char*>()) SetSMSNumber(body["smsNumber"]);
+    req->send(200, "application/json", "{\"ok\":true}");
+}
+
+/* ── SMS page ───────────────────────────────────────────────────────────── */
+
+/** @brief GET /api/sms — saved number, last SMS result, diagnostic report, queue/link state. */
+static void handleApiSms(AsyncWebServerRequest* req) {
+    char to[24], status[96];
+    bool ok = false;
+    uint32_t age = 0;
+    CellLastSms(to, &ok, status, &age);
+
+    char* report = (char*)malloc(1400);
+    uint8_t dState = 0;
+    uint32_t dAge = 0;
+    if (report) CellSmsDiag(report, 1400, &dState, &dAge);
+
+    JsonDocument doc;
+    doc["number"]    = GetSMSNumber();
+    doc["connected"] = CellIsConnected();
+    doc["cellState"] = CellStateStr();
+    doc["queueFree"] = CellJobsFree();
+    JsonObject last  = doc["last"].to<JsonObject>();
+    last["to"]     = to;
+    last["ok"]     = ok;
+    last["status"] = status;
+    last["ageS"]   = age / 1000;
+    JsonObject d   = doc["diag"].to<JsonObject>();
+    d["state"]  = (pendingSmsDiag && dState != 1) ? 1 : dState;
+    d["ageS"]   = dAge / 1000;
+    d["report"] = report ? report : "";
+    free(report);
+    sendJson(req, doc);
+}
+
+/** @brief POST /api/sms/diag — queue the SMS diagnostic AT queries. */
+static void handleApiSmsDiag(AsyncWebServerRequest* req) {
+    pendingSmsDiag = true;
+    req->send(200, "application/json", "{\"ok\":true}");
+}
+
+/**
+ * @brief POST /api/sms/test — queue a test SMS.
+ * @param data JSON @c {"to":"+1...","text":"..."}; @c to defaults to the saved number,
+ *             @c text to a short test message.
+ */
+static void handleApiSmsTest(AsyncWebServerRequest* req, uint8_t* data, size_t len, size_t, size_t) {
+    JsonDocument body;
+    if (deserializeJson(body, data, len) != DeserializationError::Ok) {
+        req->send(400, "application/json", "{\"ok\":false,\"err\":\"bad JSON\"}");
+        return;
+    }
+    String to = body["to"] | GetSMSNumber();
+    to.trim();
+    bool valid = to.length() >= 6 && to.length() < sizeof(smsTestTo);
+    for (size_t i = 0; valid && i < to.length(); i++)
+        valid = isdigit((unsigned char)to[i]) || (i == 0 && to[i] == '+');
+    if (!valid) {
+        req->send(400, "application/json", "{\"ok\":false,\"err\":\"enter a number like +15551234567\"}");
+        return;
+    }
+    if (pendingSmsTest) {
+        req->send(409, "application/json", "{\"ok\":false,\"err\":\"a test is already being queued\"}");
+        return;
+    }
+    String text = body["text"] | "";
+    text.trim();
+    if (!text.length()) text = "SMS test from " + GetUniqueName();
+    strlcpy(smsTestTo,   to.c_str(),   sizeof(smsTestTo));
+    strlcpy(smsTestText, text.c_str(), sizeof(smsTestText));
+    pendingSmsTest = true;
+    req->send(200, "application/json", "{\"ok\":true}");
+}
+
+/* ── Email ──────────────────────────────────────────────────────────────── */
+
+/** @brief GET /config/email — SMTP settings (the password only as the mask). */
+static void handleGetEmail(AsyncWebServerRequest* req) {
+    JsonDocument doc;
+    doc["enabled"] = (GetEmailEnabled() == 1);
+    doc["server"]  = GetEmailServer();
+    doc["port"]    = GetEmailPort();
+    doc["user"]    = GetEmailUser();
+    doc["pass"]    = GetEmailPass().length() ? SECRET_MASK : "";
+    doc["from"]    = GetEmailFromRaw();
+    doc["to"]      = GetEmailTo();
+    sendJson(req, doc);
+}
+
+/**
+ * @brief POST /config/email — save the SMTP settings.
+ * @param data JSON @c {"enabled","server","port","user","pass","from","to"}; a blank or
+ *             masked @c pass keeps the saved password.
+ */
+static void handlePostEmail(AsyncWebServerRequest* req, uint8_t* data, size_t len, size_t, size_t) {
+    JsonDocument body;
+    if (deserializeJson(body, data, len) != DeserializationError::Ok) {
+        req->send(400, "application/json", "{\"ok\":false,\"err\":\"bad JSON\"}");
+        return;
+    }
+    unsigned char enabled = body["enabled"] | GetEmailEnabled();
+    unsigned int  port    = body["port"]    | GetEmailPort();
+    if (port == 0 || port > 65535) port = 465;
+    String server = body["server"] | GetEmailServer();
+    String user   = body["user"]   | GetEmailUser();
+    String pass   = keepIfMasked(body["pass"] | "", GetEmailPass());
+    String from   = body["from"]   | GetEmailFromRaw();
+    String to     = body["to"]     | GetEmailTo();
+    server.trim(); user.trim(); from.trim(); to.trim();
+    SetEmailConfig(enabled, server.c_str(), port, user.c_str(), pass.c_str(), from.c_str(), to.c_str());
+    req->send(200, "application/json", "{\"ok\":true}");
+}
+
+/** @brief GET /api/email — last email result and the transcript of the last send or diagnostics. */
+static void handleApiEmail(AsyncWebServerRequest* req) {
+    char subj[48], status[96];
+    bool ok = false;
+    uint32_t age = 0;
+    CellLastEmail(subj, sizeof(subj), &ok, status, sizeof(status), &age);
+
+    char* report = (char*)malloc(1400);
+    uint8_t lState = 0;
+    uint32_t lAge = 0;
+    if (report) CellEmailLog(report, 1400, &lState, &lAge);
+
+    JsonDocument doc;
+    doc["connected"] = CellIsConnected();
+    doc["cellState"] = CellStateStr();
+    JsonObject last  = doc["last"].to<JsonObject>();
+    last["subject"] = subj;
+    last["ok"]      = ok;
+    last["status"]  = status;
+    last["ageS"]    = age / 1000;
+    JsonObject d    = doc["log"].to<JsonObject>();
+    d["state"]  = (pendingEmailDiag && lState != 1) ? 1 : lState;
+    d["ageS"]   = lAge / 1000;
+    d["report"] = report ? report : "";
+    free(report);
+    sendJson(req, doc);
+}
+
+/** @brief POST /api/email/diag — queue the email syntax/diagnostic AT queries. */
+static void handleApiEmailDiag(AsyncWebServerRequest* req) {
+    pendingEmailDiag = true;
+    req->send(200, "application/json", "{\"ok\":true}");
+}
+
+/**
+ * @brief POST /api/email/test — queue a test email to the saved recipient.
+ * @param data JSON @c {"subject":"...","text":"..."} (both optional).
+ */
+static void handleApiEmailTest(AsyncWebServerRequest* req, uint8_t* data, size_t len, size_t, size_t) {
+    JsonDocument body;
+    if (len && deserializeJson(body, data, len) != DeserializationError::Ok) {
+        req->send(400, "application/json", "{\"ok\":false,\"err\":\"bad JSON\"}");
+        return;
+    }
+    if (!GetEmailTo().length()) {
+        req->send(400, "application/json", "{\"ok\":false,\"err\":\"save a To address first\"}");
+        return;
+    }
+    if (pendingEmailTest) {
+        req->send(409, "application/json", "{\"ok\":false,\"err\":\"a test is already being queued\"}");
+        return;
+    }
+    String subj = body["subject"] | "";
+    String text = body["text"]    | "";
+    subj.trim(); text.trim();
+    if (!subj.length()) subj = "Test email from " + GetUniqueName();
+    if (!text.length()) text = "Test email sent over LTE by the SIM7070 modem.";
+    strlcpy(emailTestSubj, subj.c_str(), sizeof(emailTestSubj));
+    strlcpy(emailTestText, text.c_str(), sizeof(emailTestText));
+    pendingEmailTest = true;
     req->send(200, "application/json", "{\"ok\":true}");
 }
 
@@ -409,6 +605,20 @@ void WebStart() {
     server.on("/config/cellular", HTTP_POST, [](AsyncWebServerRequest* req){},
         NULL, handlePostCellConfig);
     server.on("/api/pushover/status", HTTP_GET, handleApiPushoverStatus);
+    server.on("/api/sms",      HTTP_GET,  handleApiSms);
+    server.on("/api/sms/diag", HTTP_POST, handleApiSmsDiag);
+    server.on("/api/sms/test", HTTP_POST, [](AsyncWebServerRequest* req){},
+        NULL, handleApiSmsTest);
+    server.on("/config/email", HTTP_GET, handleGetEmail);
+    server.on("/config/email", HTTP_POST, [](AsyncWebServerRequest* req){},
+        NULL, handlePostEmail);
+    server.on("/api/email",      HTTP_GET,  handleApiEmail);
+    server.on("/api/email/diag", HTTP_POST, handleApiEmailDiag);
+    server.on("/api/email/test", HTTP_POST, [](AsyncWebServerRequest* req){},
+        NULL, handleApiEmailTest);
+
+    /* Holds the SMTP password in plain text: never serve it (registered before serveStatic). */
+    server.on("/Emailconfig.json", HTTP_ANY, [](AsyncWebServerRequest* req){ req->send(404); });
 
     server.serveStatic("/", LittleFS, "/");
     server.onNotFound([](AsyncWebServerRequest* req){ req->send(404); });
@@ -428,6 +638,22 @@ void WebHandel() {
     if (pendingPushoverTest) {
         pendingPushoverTest = false;
         Pushover("LTE Test", "Test notification from ESP32 LTE device");
+    }
+    if (pendingSmsDiag) {
+        pendingSmsDiag = false;
+        CellSmsDiagRequest();
+    }
+    if (pendingSmsTest) {
+        SendTextMsg(smsTestTo, smsTestText);
+        pendingSmsTest = false;
+    }
+    if (pendingEmailDiag) {
+        pendingEmailDiag = false;
+        CellEmailDiagRequest();
+    }
+    if (pendingEmailTest) {
+        Email(emailTestSubj, emailTestText);
+        pendingEmailTest = false;
     }
     if (!wsconnected) return;
     if ((millis() - lastWebTime) < (unsigned long)webInterval) return;

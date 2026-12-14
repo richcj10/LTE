@@ -361,6 +361,96 @@
         </div>
         <div style="margin-top:8px;"><span class="status-text" id="pv-import-msg"></span></div>
       </div>
+
+      <div class="card">
+        <div class="card-title">SMS</div>
+        <div class="form-row">
+          <label>Alert Number</label>
+          <input type="tel" id="sms-number" placeholder="+15551234567">
+          <button class="btn" onclick="saveSmsNumber()">Save</button>
+        </div>
+        <div style="font-size:.8em;color:var(--muted);margin:-4px 0 10px;">
+          Destination for RS485 alerts sent as SMS. International format (+1…). Leave blank and Save to disable.
+        </div>
+        <div class="form-row">
+          <label>Test Text</label>
+          <input type="text" id="sms-text" maxlength="120" placeholder="(default: SMS test from &lt;device&gt;)">
+          <button class="btn-ghost" onclick="testSms()" id="sms-test-btn">Send Test</button>
+        </div>
+        <div class="btn-row"><span class="status-text" id="sms-msg"></span></div>
+        <div style="margin-top:10px;padding:8px;background:var(--surface);border-radius:6px;font-size:.85em;">
+          <span style="color:var(--muted)">Last SMS:</span>
+          <span id="sms-last-to" style="margin-left:6px;font-weight:500;">—</span>
+          <span id="sms-last-badge" class="badge badge-grey" style="margin-left:8px;">—</span>
+          <div id="sms-last-status" style="margin-top:6px;word-break:break-all;color:var(--muted);"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">SMS Diagnostics</div>
+        <div class="btn-row">
+          <button class="btn" onclick="runSmsDiag()" id="sms-diag-btn">Run Diagnostics</button>
+          <span id="sms-link-badge" class="badge badge-grey">—</span>
+          <span class="status-text" id="sms-diag-msg"></span>
+        </div>
+        <div class="terminal" id="sms-diag-out" style="margin-top:10px;min-height:120px;white-space:pre;overflow-x:auto;"></div>
+        <div id="sms-diag-hints" style="margin-top:10px;font-size:.85em;"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Email (SMTP via modem)</div>
+        <div class="form-row">
+          <label>Enabled</label>
+          <input type="checkbox" id="em-en">
+        </div>
+        <div class="form-row">
+          <label>SMTP Server</label>
+          <input type="text" id="em-server" placeholder="blank = smtp.gmail.com">
+        </div>
+        <div class="form-row">
+          <label>Port</label>
+          <input type="number" id="em-port" min="1" max="65535" placeholder="465" style="max-width:100px;">
+        </div>
+        <div class="form-row">
+          <label>Login</label>
+          <input type="email" id="em-user" placeholder="you@gmail.com">
+        </div>
+        <div class="form-row">
+          <label>Password</label>
+          <input type="password" id="em-pass" placeholder="App password">
+          <button class="btn-ghost" onclick="togglePwd('em-pass',this)" title="Show/hide">&#128065;</button>
+        </div>
+        <div class="form-row">
+          <label>From</label>
+          <input type="email" id="em-from" placeholder="(blank = same as login)">
+        </div>
+        <div class="form-row">
+          <label>To</label>
+          <input type="email" id="em-to" placeholder="where alerts go">
+        </div>
+        <div style="font-size:.8em;color:var(--muted);margin:-4px 0 10px;">
+          Gmail: port 465, your full address as Login, and a 16-character
+          <a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noopener">app password</a>
+          (needs 2-Step Verification), typed without spaces. Your normal Gmail password will not work.
+        </div>
+        <div class="btn-row">
+          <button class="btn" onclick="saveEmail()">Save</button>
+          <button class="btn-ghost" onclick="loadEmail()">Reload</button>
+          <button class="btn-ghost" onclick="testEmail()" id="em-test-btn">Send Test</button>
+          <button class="btn-ghost" onclick="runEmailDiag()" id="em-diag-btn">Diagnostics</button>
+          <span class="status-text" id="em-msg"></span>
+        </div>
+        <div style="margin-top:10px;padding:8px;background:var(--surface);border-radius:6px;font-size:.85em;">
+          <span style="color:var(--muted)">Last email:</span>
+          <span id="em-last-subj" style="margin-left:6px;font-weight:500;">—</span>
+          <span id="em-last-badge" class="badge badge-grey" style="margin-left:8px;">—</span>
+          <div id="em-last-status" style="margin-top:6px;word-break:break-all;color:var(--muted);"></div>
+        </div>
+        <div style="margin-top:10px;font-size:.85em;color:var(--muted);">
+          Modem log <span id="em-log-age"></span>
+        </div>
+        <div class="terminal" id="em-log" style="margin-top:4px;min-height:120px;white-space:pre;overflow-x:auto;"></div>
+      </div>
     </div>
 
   </main>
@@ -387,7 +477,7 @@ var _tabLoaders = {
   ota:    loadOTA,
   wifi:   loadWifi,
   mqtt:   loadMqtt,
-  notif:  loadPushover
+  notif:  function() { loadPushover(); loadSms(); loadEmail(); }
 };
 
 var _pollIntervals = {
@@ -798,6 +888,194 @@ function importPushoverJson(input) {
     input.value = '';
   };
   reader.readAsText(file);
+}
+
+/* ── SMS ─────────────────────────────────────────────────────── */
+var _smsPoll = null, _smsWatchUntil = 0;
+
+function smsAge(s) {
+  if (!s) return '';
+  return s < 60 ? s + ' s ago' : s < 3600 ? Math.floor(s / 60) + ' min ago' : Math.floor(s / 3600) + ' h ago';
+}
+
+/* Plain-language checks on the diagnostic report (SIM7070G, Hologram). */
+function smsHints(r) {
+  var h = [];
+  function ok(t)  { h.push('<div style="color:var(--green,#3c3)">&#10004; ' + t + '</div>'); }
+  function bad(t) { h.push('<div style="color:var(--red,#e44)">&#10008; ' + t + '</div>'); }
+  function note(t){ h.push('<div style="color:var(--muted)">&#8226; ' + t + '</div>'); }
+  if (!r) return '';
+  if (/\+CPIN: READY/.test(r)) ok('SIM ready'); else bad('SIM not ready (CPIN)');
+  var m = r.match(/\+CEREG: \d,(\d)/);
+  if (m && (m[1] === '1' || m[1] === '5')) ok('Registered on LTE (' + (m[1] === '5' ? 'roaming' : 'home') + ')');
+  else bad('Not registered on LTE (CEREG stat ' + (m ? m[1] : '?') + ')');
+  m = r.match(/\+CSQ: (\d+)/);
+  if (m) { var q = +m[1]; if (q === 99 || q < 5) bad('Weak / no signal (CSQ ' + q + ')'); else ok('Signal CSQ ' + q); }
+  m = r.match(/\+CSCA: "([^"]*)"/);
+  if (m && m[1].length > 3) ok('SMS centre set (' + m[1] + ')'); else bad('No SMS centre address (CSCA) — SMS cannot be submitted');
+  m = r.match(/\+CSMS: \d+,(\d),(\d)/);
+  if (m) { if (m[2] === '1') ok('Mobile-originated SMS supported (CSMS)'); else bad('Mobile-originated SMS not supported (CSMS mo=0)'); }
+  m = r.match(/\+CEMODE: (\d)/);
+  if (m) { if (m[1] === '2' || m[1] === '1') ok('UE mode CS/PS (' + m[1] + ') — combined attach for SMS');
+           else bad('UE mode ' + m[1] + ' is PS-only — SMS needs CS/PS (Hologram: csps-2)'); }
+  else note('UE mode (CEMODE) not reported by this modem firmware');
+  if (/CMGF=1\s+-> (?!.*ERROR)/.test(r)) ok('Text mode OK');
+  note('Hologram: check the SIM\'s outbound SMS limit and the History tab ("Outbound SMS") in the dashboard.');
+  note('Recipients see an internal Hologram number (+882…); some carriers block international senders.');
+  return h.join('');
+}
+
+function loadSms() {
+  fetch('/api/sms', { cache: 'no-store' }).then(function(r) { return r.json(); }).then(function(d) {
+    var num = document.getElementById('sms-number');
+    if (document.activeElement !== num) num.value = d.number || '';
+    badge('sms-link-badge', d.connected ? 'LTE connected' : (d.cellState || 'Offline'),
+          d.connected ? 'badge-green' : 'badge-yellow');
+
+    var L = d.last || {};
+    document.getElementById('sms-last-to').textContent = L.ageS ? (L.to + ' · ' + smsAge(L.ageS)) : '—';
+    var b = document.getElementById('sms-last-badge');
+    b.textContent = L.ageS ? (L.ok ? 'Sent' : 'Failed') : 'None yet';
+    b.className   = 'badge ' + (!L.ageS ? 'badge-grey' : (L.ok ? 'badge-green' : 'badge-red'));
+    document.getElementById('sms-last-status').textContent = L.ageS ? L.status : '';
+
+    var D = d.diag || {};
+    var out = document.getElementById('sms-diag-out');
+    if (D.state === 1) {
+      setMsg('sms-diag-msg', 'Running… (wakes the modem if it is asleep)');
+      document.getElementById('sms-diag-btn').disabled = true;
+    } else {
+      document.getElementById('sms-diag-btn').disabled = false;
+      if (D.state === 2) setMsg('sms-diag-msg', 'Report from ' + smsAge(D.ageS || 1));
+      else setMsg('sms-diag-msg', '');
+    }
+    out.textContent = D.report || (D.state === 1 ? '' : 'No report yet — press Run Diagnostics.');
+    document.getElementById('sms-diag-hints').innerHTML = D.report ? smsHints(D.report) : '';
+
+    /* keep polling while something is in flight */
+    var busy = D.state === 1 || Date.now() < _smsWatchUntil;
+    if (busy && _activeTab === 'notif') { clearTimeout(_smsPoll); _smsPoll = setTimeout(loadSms, 2000); }
+  }).catch(function() {});
+}
+
+function saveSmsNumber() {
+  var n = document.getElementById('sms-number').value.trim();
+  if (n && !/^\+?\d{6,22}$/.test(n)) { setMsg('sms-msg', 'Use digits with an optional leading +, e.g. +15551234567', true); return; }
+  setMsg('sms-msg', 'Saving…');
+  fetch('/config/cellular', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ smsNumber: n }) })
+    .then(function(r) { return r.json(); })
+    .then(function(d) { setMsg('sms-msg', d.ok ? (n ? 'Saved' : 'Cleared — SMS alerts disabled') : 'Error', !d.ok); })
+    .catch(function() { setMsg('sms-msg', 'Request failed', true); });
+}
+
+function testSms() {
+  var btn = document.getElementById('sms-test-btn');
+  var body = { to: document.getElementById('sms-number').value.trim(),
+               text: document.getElementById('sms-text').value.trim() };
+  btn.disabled = true;
+  setMsg('sms-msg', 'Queuing test SMS…');
+  fetch('/api/sms/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+    .then(function(r) { return r.json(); })
+    .then(function(d) {
+      setMsg('sms-msg', d.ok ? 'Queued — result appears under Last SMS (up to ~2 min)' : ('Error: ' + (d.err || 'unknown')), !d.ok);
+      if (d.ok) { _smsWatchUntil = Date.now() + 150000; loadSms(); }
+      setTimeout(function() { btn.disabled = false; }, 5000);
+    })
+    .catch(function() { setMsg('sms-msg', 'Request failed', true); btn.disabled = false; });
+}
+
+function runSmsDiag() {
+  document.getElementById('sms-diag-btn').disabled = true;
+  setMsg('sms-diag-msg', 'Queued…');
+  fetch('/api/sms/diag', { method: 'POST' })
+    .then(function() { setTimeout(loadSms, 1000); })
+    .catch(function() { setMsg('sms-diag-msg', 'Request failed', true); document.getElementById('sms-diag-btn').disabled = false; });
+}
+
+/* ── Email (SMTP via modem) ─────────────────────────────────── */
+var _emPoll = null, _emWatchUntil = 0;
+
+function loadEmail() {
+  fetch('/config/email', { cache: 'no-store' }).then(function(r) { return r.json(); }).then(function(d) {
+    var ids = { 'em-server': d.server, 'em-port': d.port, 'em-user': d.user,
+                'em-pass': d.pass, 'em-from': d.from, 'em-to': d.to };
+    for (var id in ids) {
+      var el = document.getElementById(id);
+      if (document.activeElement !== el) el.value = (ids[id] === undefined || ids[id] === null) ? '' : ids[id];
+    }
+    document.getElementById('em-en').checked = !!d.enabled;
+  }).catch(function() { setMsg('em-msg', 'Load error', true); });
+  loadEmailStatus();
+}
+
+function loadEmailStatus() {
+  fetch('/api/email', { cache: 'no-store' }).then(function(r) { return r.json(); }).then(function(d) {
+    var L = d.last || {};
+    document.getElementById('em-last-subj').textContent = L.ageS ? (L.subject + ' · ' + smsAge(L.ageS)) : '—';
+    var b = document.getElementById('em-last-badge');
+    b.textContent = L.ageS ? (L.ok ? 'Sent' : 'Failed') : 'None yet';
+    b.className   = 'badge ' + (!L.ageS ? 'badge-grey' : (L.ok ? 'badge-green' : 'badge-red'));
+    document.getElementById('em-last-status').textContent = L.ageS ? L.status : '';
+
+    var G = d.log || {};
+    document.getElementById('em-diag-btn').disabled = (G.state === 1);
+    document.getElementById('em-log-age').textContent =
+      G.state === 1 ? '(running… wakes the modem if it is asleep)' : (G.state === 2 ? '(' + smsAge(G.ageS || 1) + ')' : '');
+    document.getElementById('em-log').textContent =
+      G.report || (G.state === 1 ? '' : 'No log yet. Send Test or Diagnostics fills this in.');
+
+    var busy = G.state === 1 || Date.now() < _emWatchUntil;
+    if (busy && _activeTab === 'notif') { clearTimeout(_emPoll); _emPoll = setTimeout(loadEmailStatus, 2000); }
+  }).catch(function() {});
+}
+
+function saveEmail() {
+  var port = parseInt(document.getElementById('em-port').value, 10) || 465;
+  var body = {
+    enabled: document.getElementById('em-en').checked ? 1 : 0,
+    server:  document.getElementById('em-server').value.trim(),
+    port:    port,
+    user:    document.getElementById('em-user').value.trim(),
+    pass:    document.getElementById('em-pass').value,
+    from:    document.getElementById('em-from').value.trim(),
+    to:      document.getElementById('em-to').value.trim()
+  };
+  if (body.to && body.to.indexOf('@') < 1) { setMsg('em-msg', 'To must be an email address', true); return; }
+  if (body.enabled) {
+    var missing = [];
+    if (!body.user)   missing.push('Login');
+    if (!body.pass)   missing.push('Password');
+    if (!body.to)     missing.push('To');
+    if (missing.length) { setMsg('em-msg', 'Fill in: ' + missing.join(', '), true); return; }
+  }
+  setMsg('em-msg', 'Saving…');
+  fetch('/config/email', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+    .then(function(r) { return r.json(); })
+    .then(function(d) { setMsg('em-msg', d.ok ? 'Saved' : 'Error: ' + (d.err || 'unknown'), !d.ok); if (d.ok) loadEmail(); })
+    .catch(function() { setMsg('em-msg', 'Request failed', true); });
+}
+
+function testEmail() {
+  var btn = document.getElementById('em-test-btn');
+  btn.disabled = true;
+  setMsg('em-msg', 'Queuing test email…');
+  fetch('/api/email/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+    .then(function(r) { return r.json(); })
+    .then(function(d) {
+      setMsg('em-msg', d.ok ? 'Queued — result appears under Last email (up to ~3 min)' : ('Error: ' + (d.err || 'unknown')), !d.ok);
+      if (d.ok) { _emWatchUntil = Date.now() + 240000; loadEmailStatus(); }
+      setTimeout(function() { btn.disabled = false; }, 5000);
+    })
+    .catch(function() { setMsg('em-msg', 'Request failed', true); btn.disabled = false; });
+}
+
+function runEmailDiag() {
+  document.getElementById('em-diag-btn').disabled = true;
+  setMsg('em-msg', 'Diagnostics queued…');
+  fetch('/api/email/diag', { method: 'POST' })
+    .then(function() { _emWatchUntil = Date.now() + 180000; setTimeout(loadEmailStatus, 1000); })
+    .catch(function() { setMsg('em-msg', 'Request failed', true); document.getElementById('em-diag-btn').disabled = false; });
 }
 
 /* ── Init ───────────────────────────────────────────────────── */

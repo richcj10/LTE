@@ -16,6 +16,7 @@ MQTTConfig            mqconfig;
 static SystemConfig   sysconfig;
 static PushoverConfig pvconfig;
 static CellularConfig cellconfig;
+static EmailConfig    emconfig;
 
 static bool _needsAP = false;
 
@@ -26,6 +27,7 @@ static bool _needsAP = false;
 char FileStstemStart() {
     char result = FileSystemInit(&wfconfig, &mqconfig, &sysconfig, &pvconfig);
     CellularComfig(&cellconfig);
+    EmailComfig(&emconfig);
     _needsAP = (result == 2);
     return (result == 0) ? 0 : 1;
 }
@@ -106,6 +108,46 @@ void SetHeartbeatMins(unsigned int mins) {
     cellconfig.heartbeatMins = mins;
     CellularsaveConfiguration(&cellconfig);
 }
+
+/** @return SMS destination for RS485 alerts ("" = not set). */
+String GetSMSNumber() { return String(cellconfig.smsNumber); }
+
+/**
+ * @brief Update the RS485-alert SMS destination and persist it.
+ * @param number Phone number in international format, e.g. +15551234567.
+ */
+void SetSMSNumber(const char* number) {
+    strlcpy(cellconfig.smsNumber, number ? number : "", sizeof(cellconfig.smsNumber));
+    CellularsaveConfiguration(&cellconfig);
+}
+
+unsigned char GetEmailEnabled() { return emconfig.enabled; }
+/* A blank server or port (field left empty on the web page) means the Gmail defaults. */
+String        GetEmailServer()  { return String(emconfig.server[0] ? emconfig.server : "smtp.gmail.com"); }
+unsigned int  GetEmailPort()    { return emconfig.port ? emconfig.port : 465; }
+String        GetEmailUser()    { return String(emconfig.user); }
+String        GetEmailPass()    { return String(emconfig.pass); }
+String        GetEmailFrom()    { return String(emconfig.from[0] ? emconfig.from : emconfig.user); }
+String        GetEmailTo()      { return String(emconfig.to); }
+
+/**
+ * @brief Update and persist the SMTP email settings.
+ * @param from Sender address; "" means "same as user".
+ */
+void SetEmailConfig(unsigned char enabled, const char* server, unsigned int port,
+                    const char* user, const char* pass, const char* from, const char* to) {
+    emconfig.enabled = enabled;
+    emconfig.port    = port;
+    strlcpy(emconfig.server, server ? server : "", sizeof(emconfig.server));
+    strlcpy(emconfig.user,   user   ? user   : "", sizeof(emconfig.user));
+    strlcpy(emconfig.pass,   pass   ? pass   : "", sizeof(emconfig.pass));
+    strlcpy(emconfig.from,   from   ? from   : "", sizeof(emconfig.from));
+    strlcpy(emconfig.to,     to     ? to     : "", sizeof(emconfig.to));
+    EmailsaveConfiguration(&emconfig);
+}
+
+/** @return The sender address as stored ("" = same as user), for the config page. */
+String GetEmailFromRaw() { return String(emconfig.from); }
 
 /**
  * @brief Save new WiFi credentials to NVS and clear the AP-mode flag.

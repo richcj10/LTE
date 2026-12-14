@@ -27,6 +27,7 @@ static const char* MQTTfilename      = "/MQTTconfig.json";
 static const char* Systemfilename    = "/system.json";
 static const char* Pushoverfilename  = "/Pushoverconfig.json";
 static const char* Cellularfilename  = "/Cellularconfig.json";
+static const char* Emailfilename     = "/Emailconfig.json";
 
 static bool DefaultsLoaded = 0;
 
@@ -357,8 +358,10 @@ void CellularComfig(struct CellularConfig* CC) {
 void CellularloadConfiguration(struct CellularConfig* CC) {
   File file = LittleFS.open(Cellularfilename);
   JsonDocument doc;
-  if (deserializeJson(doc, file) == DeserializationError::Ok)
+  if (deserializeJson(doc, file) == DeserializationError::Ok) {
     CC->heartbeatMins = doc["heartbeatMins"] | 10;
+    strlcpy(CC->smsNumber, doc["smsNumber"] | "", sizeof(CC->smsNumber));
+  }
   file.close();
 }
 
@@ -369,8 +372,55 @@ void CellularsaveConfiguration(struct CellularConfig* CC) {
   if (file) {
     JsonDocument doc;
     doc["heartbeatMins"] = CC->heartbeatMins;
+    doc["smsNumber"]     = CC->smsNumber;
     if (serializeJson(doc, file) == 0)
       Log(ERROR, "Failed to write Cellular config file\n");
+    file.close();
+  }
+}
+
+/* ── Email config JSON ───────────────────────────────────────────────────── */
+
+/** @brief Load or create the Email JSON config file. */
+void EmailComfig(struct EmailConfig* EC) {
+  if (LittleFS.exists(Emailfilename)) {
+    EmailloadConfiguration(EC);
+  } else {
+    EmailsaveConfiguration(EC);
+  }
+}
+
+/** @brief Load SMTP email settings from LittleFS JSON. */
+void EmailloadConfiguration(struct EmailConfig* EC) {
+  File file = LittleFS.open(Emailfilename);
+  JsonDocument doc;
+  if (deserializeJson(doc, file) == DeserializationError::Ok) {
+    EC->enabled = doc["enabled"] | EC->enabled;
+    EC->port    = doc["port"]    | EC->port;
+    strlcpy(EC->server, doc["server"] | EC->server, sizeof(EC->server));
+    strlcpy(EC->user,   doc["user"]   | EC->user,   sizeof(EC->user));
+    strlcpy(EC->pass,   doc["pass"]   | EC->pass,   sizeof(EC->pass));
+    strlcpy(EC->from,   doc["from"]   | EC->from,   sizeof(EC->from));
+    strlcpy(EC->to,     doc["to"]     | EC->to,     sizeof(EC->to));
+  }
+  file.close();
+}
+
+/** @brief Save SMTP email settings to LittleFS JSON. */
+void EmailsaveConfiguration(struct EmailConfig* EC) {
+  LittleFS.remove(Emailfilename);
+  File file = LittleFS.open(Emailfilename, "w");
+  if (file) {
+    JsonDocument doc;
+    doc["enabled"] = EC->enabled;
+    doc["server"]  = EC->server;
+    doc["port"]    = EC->port;
+    doc["user"]    = EC->user;
+    doc["pass"]    = EC->pass;
+    doc["from"]    = EC->from;
+    doc["to"]      = EC->to;
+    if (serializeJson(doc, file) == 0)
+      Log(ERROR, "Failed to write Email config file\n");
     file.close();
   }
 }

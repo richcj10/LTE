@@ -23,7 +23,7 @@ static WiFiUDP   ntpUDP;
 static NTPClient timeClient(ntpUDP, "3.north-america.pool.ntp.org", 3600, 60000);
 
 static const char AP_SSID_PREFIX[] = "LTE-Setup";
-static const char AP_PASSWORD[]    = "LTEAP";
+static const char AP_PASSWORD[]    = "LTEsetup";  /* WPA2 needs >= 8 chars, else softAP() fails */
 
 static bool _haveWiFi = false;
 static char _status   = 0;

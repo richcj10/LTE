@@ -42,6 +42,65 @@ bool Pushover(const char* title, const char* message);
  * @return @c true if enqueued; @c false if the queue is full.
  */
 bool SendTextMsg(const char* number, const char* message);
+
+/**
+ * @brief Delivery callback for tagged jobs.
+ * @param tag  The tag given to PushoverTagged() / SendTextMsgTagged() / EmailTagged().
+ * @param sent @c true = Pushover HTTP 200 / SMS accepted by the network / email accepted by the
+ *             SMTP server; @c false = rejected (4xx, disabled, login refused) or given up after retries.
+ * @warning Runs on the cellular task (core 0).  Keep it short and thread-safe.
+ */
+typedef void (*CellJobDoneFn)(uint16_t tag, bool sent);
+
+/** @brief Pushover() whose outcome is reported to the CellJobDoneFn with @p tag (non-zero). */
+bool    PushoverTagged(const char* title, const char* message, uint16_t tag);
+/** @brief SendTextMsg() whose outcome is reported to the CellJobDoneFn with @p tag (non-zero). */
+bool    SendTextMsgTagged(const char* number, const char* message, uint16_t tag);
+/** @brief Register the single delivery callback for tagged jobs. */
+void    CellSetJobDoneHandler(CellJobDoneFn fn);
+/** @return Free slots in the job queue (0–8). */
+uint8_t CellJobsFree();
+
+/** @brief Queue the SMS diagnostic AT queries (wakes the modem).  @return false if the queue is full. */
+bool    CellSmsDiagRequest();
+/**
+ * @brief Copy the SMS diagnostic report.
+ * @param out   Buffer for the text report (≥1400 bytes for the full report).
+ * @param state 0 = never run, 1 = queued/running, 2 = done.
+ * @param ageMs Time since the report was produced (0 if never).
+ */
+void    CellSmsDiag(char* out, size_t len, uint8_t* state, uint32_t* ageMs);
+/**
+ * @brief Last SMS attempt: destination (24 B), accepted flag, status text (96 B, includes the
+ *        +CMGS reference or the modem's error), and age in ms (0 = no SMS sent since boot).
+ */
+void    CellLastSms(char* toOut, bool* okOut, char* statusOut, uint32_t* ageMs);
+
+/**
+ * @brief Queue an email to the configured recipient (non-blocking).
+ *
+ * Sent by the modem's built-in SMTP client using the settings from
+ * GetEmail*() (server, port, login, From, To).
+ *
+ * @param subject Subject line — max 47 chars.
+ * @param body    Message body — max 127 chars.
+ * @return @c true if enqueued; @c false if the queue is full.
+ */
+bool    Email(const char* subject, const char* body);
+/** @brief Email() whose outcome is reported to the CellJobDoneFn with @p tag (non-zero). */
+bool    EmailTagged(const char* subject, const char* body, uint16_t tag);
+/** @brief Queue the email syntax/diagnostic AT queries (wakes the modem).  @return false if the queue is full. */
+bool    CellEmailDiagRequest();
+/**
+ * @brief Copy the email transcript: every AT command and reply of the last send or diagnostic run.
+ * @param out   Buffer (≥1400 bytes for the full transcript).
+ * @param state 0 = never run, 1 = diagnostics queued/running, 2 = done.
+ * @param ageMs Time since the transcript was produced (0 if never).
+ */
+void    CellEmailLog(char* out, size_t len, uint8_t* state, uint32_t* ageMs);
+/** @brief Last email attempt: subject, sent flag, status text, and age in ms (0 = none since boot). */
+void    CellLastEmail(char* subjOut, size_t subjLen, bool* okOut, char* statusOut, size_t statusLen,
+                      uint32_t* ageMs);
 /** @} */
 
 /** @defgroup gps GPS control and position data

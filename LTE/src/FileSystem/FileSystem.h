@@ -8,7 +8,7 @@
  *
  * Config files on LittleFS:
  *   /WiFiconfig.json, /MQTTconfig.json, /system.json,
- *   /Pushoverconfig.json, /Cellularconfig.json
+ *   /Pushoverconfig.json, /Cellularconfig.json, /Emailconfig.json
  */
 #ifndef FILESYSTEM_H
 #define FILESYSTEM_H
@@ -52,9 +52,21 @@ struct PushoverConfig {
   char userKey[48] = "";      /**< Pushover user or group key */
 };
 
+/** @brief SMTP email settings, used by the modem's built-in email client. */
+struct EmailConfig {
+  unsigned char enabled = 0;               /**< 1 = email sending is enabled */
+  char server[48]   = "smtp.gmail.com";    /**< SMTP server host name */
+  unsigned int port = 465;                 /**< SMTP port (465 = implicit TLS) */
+  char user[64]     = "";                  /**< SMTP login (Gmail: the full address) */
+  char pass[40]     = "";                  /**< SMTP password (Gmail: a 16-character app password) */
+  char from[64]     = "";                  /**< Sender address ("" = same as user) */
+  char to[64]       = "";                  /**< Default recipient address */
+};
+
 /** @brief Cellular modem duty-cycle configuration. */
 struct CellularConfig {
   unsigned int heartbeatMins = 360;  /**< Modem sleep duration in minutes between duty-cycle wakes (default 6 h) */
+  char smsNumber[24] = "";           /**< Destination for RS485 alerts sent as SMS (e.g. +15551234567) */
 };
 
 /**
@@ -127,6 +139,13 @@ void CellularComfig(struct CellularConfig* CC);
 void CellularloadConfiguration(struct CellularConfig* CC);
 /** @brief Save Cellular config to LittleFS JSON. */
 void CellularsaveConfiguration(struct CellularConfig* CC);
+
+/** @brief Load or create the Email config JSON file. */
+void EmailComfig(struct EmailConfig* EC);
+/** @brief Load Email config from LittleFS JSON. */
+void EmailloadConfiguration(struct EmailConfig* EC);
+/** @brief Save Email config to LittleFS JSON. */
+void EmailsaveConfiguration(struct EmailConfig* EC);
 
 /** @brief Save the mDNS hostname into the WiFi config struct (not persisted here). */
 void SaveHostName(struct WiFiConfig* WFC);

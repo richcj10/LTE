@@ -3,10 +3,9 @@
  * @brief MAX17048 LiPo fuel-gauge driver interface.
  *
  * Wraps the SparkFun MAX1704x library.  Tracks battery voltage,
- * state-of-charge (SoC), and charge/discharge rate over I²C.  Also
- * runs a hysteresis-based state machine that classifies the power source
- * as AC-connected (ACON) or running on backup battery (BUBON) by watching
- * sustained changes in charge rate.
+ * state-of-charge (SoC), and charge/discharge rate over I²C.  The power
+ * source — AC-connected (ACON) or backup battery (BUBON) — comes from the
+ * supply-sense divider on VSENSE_PIN (GPIO 34), not from the gauge.
  */
 #ifndef FUELGAUGE_H
 #define FUELGAUGE_H
@@ -29,8 +28,8 @@ void FGsetup(char Debug);
 /**
  * @brief Poll the fuel gauge and update voltage, SoC, rate, and power-mode state.
  *
- * The power-mode state machine transitions to BUBON after 30 consecutive seconds
- * of discharge rate below –6 %/hr, and back to ACON after 30 s above –4.1 %/hr.
+ * Also reads the supply-sense pin: ACON above VSENSE_ON_MV, BUBON below
+ * VSENSE_OFF_MV, after VSENSE_DEBOUNCE consecutive readings (~2 s).
  *
  * Call from the main loop at every UPDATE_LOOP interval.
  */
@@ -56,6 +55,12 @@ char GetPowerMode();
 
 /** @return Instantaneous charge/discharge rate in %/hr (negative = discharging). */
 float GetCellRate();
+
+/** @return VIN (external supply input) in volts: sense-pin voltage × VSENSE_RATIO. */
+float GetSupplyV();
+
+/** @return Raw supply-sense pin voltage in millivolts. */
+uint16_t GetSenseMv();
 
 /** @return Battery voltage formatted to two decimal places, e.g. @c "3.82". */
 String GetCellVString();

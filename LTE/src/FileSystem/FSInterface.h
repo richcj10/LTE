@@ -5,7 +5,7 @@
  * Initialises LittleFS on first call and loads all configuration structs.
  * NVS (ESP32 Non-Volatile Storage) is the primary store for WiFi and MQTT
  * credentials.  LittleFS JSON files are the import/fallback source and the
- * primary store for Pushover, Cellular, and System config.
+ * primary store for Pushover, Email, Cellular, and System config.
  *
  * Client code should always go through these functions rather than accessing
  * the FileSystem structs directly.
@@ -93,6 +93,35 @@ unsigned int GetHeartbeatMins();
  * @param mins New interval in minutes (minimum 1).
  */
 void         SetHeartbeatMins(unsigned int mins);
+
+/** @return SMS destination for RS485 alerts ("" = not set). */
+String       GetSMSNumber();
+/** @brief Set the SMS destination for RS485 alerts and persist it to LittleFS. */
+void         SetSMSNumber(const char* number);
+/** @} */
+
+/** @defgroup fsi_email SMTP email settings
+ *  @{
+ */
+/** @return @c 1 if email sending is enabled, @c 0 otherwise. */
+unsigned char GetEmailEnabled();
+/** @return SMTP server host name ("smtp.gmail.com" when none is saved). */
+String        GetEmailServer();
+/** @return SMTP server port (465 = implicit TLS; also the default when none is saved). */
+unsigned int  GetEmailPort();
+/** @return SMTP login name. */
+String        GetEmailUser();
+/** @return SMTP password. */
+String        GetEmailPass();
+/** @return Sender address (falls back to the login name when not set). */
+String        GetEmailFrom();
+/** @return Sender address as stored ("" = same as the login name). */
+String        GetEmailFromRaw();
+/** @return Default recipient address. */
+String        GetEmailTo();
+/** @brief Update the SMTP email settings and persist them to LittleFS. */
+void          SetEmailConfig(unsigned char enabled, const char* server, unsigned int port,
+                             const char* user, const char* pass, const char* from, const char* to);
 /** @} */
 
 /**

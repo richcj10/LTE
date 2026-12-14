@@ -2,7 +2,7 @@
  * @file LED.h
  * @brief NeoPixel RGB LED driver with DEFAULT / BLINK / FLASH animation modes.
  *
- * A single WS2812B LED on DATA_PIN (GPIO 21) is driven via FastLED.
+ * A single WS2812B LED on DATA_PIN (GPIO 21) is driven with rgbLedWrite().
  * Colour is expressed as an HSV hue (0–255); brightness is set separately.
  * The animation state machine is advanced by calling LEDUpdate() from the
  * main loop every iteration.
@@ -18,7 +18,7 @@
 #define LED_FLASH   12  /**< Short 50 ms flash followed by off for the configured interval */
 /** @} */
 
-/** @brief Initialise FastLED and attach the single NeoPixel to DATA_PIN. */
+/** @brief Initialise the single WS2812 on DATA_PIN (starts dark). */
 void LEDsetup();
 
 /**

@@ -74,7 +74,11 @@ char Log(char level, const char* format, ...) {
 
     if (!levelEnabled && level != 0) return 0;
 
-    static char loc_buf[64];
+    /* Log() is called from the cellular task (core 0) and the main loop
+       (core 1) at the same time. The buffer is per call (stack, or heap for
+       long lines), never shared, and the mutex keeps each line in one piece. */
+    static SemaphoreHandle_t mtx = xSemaphoreCreateMutex();
+    char loc_buf[128];
     char* temp = loc_buf;
     int len;
     va_list arg, copy;
@@ -82,6 +86,7 @@ char Log(char level, const char* format, ...) {
     va_copy(copy, arg);
     len = vsnprintf(NULL, 0, format, copy);
     va_end(copy);
+    if (len < 0) { va_end(arg); return 0; }
     if (len >= (int)sizeof(loc_buf)) {
         temp = (char*)malloc(len + 1);
         if (temp == NULL) { va_end(arg); return 0; }
@@ -89,9 +94,11 @@ char Log(char level, const char* format, ...) {
     vsnprintf(temp, len + 1, format, arg);
     va_end(arg);
 
+    xSemaphoreTake(mtx, portMAX_DELAY);
     if (SerialEnabled) ets_printf("%s%s", prefix, temp);
     if (WiFiLog)       WebLogSend(String(prefix) + temp);
+    xSemaphoreGive(mtx);
 
-    if (len >= (int)sizeof(loc_buf)) free(temp);
+    if (temp != loc_buf) free(temp);
     return 0;
 }

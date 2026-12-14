@@ -126,7 +126,10 @@ void RunLoop() {
         if (!WiFiIsAPMode() && WiFi.status() != WL_CONNECTED) {
             WiFi.disconnect();
             WiFi.reconnect();
+            /* 4 failed checks in a row (~40 s offline) -> restart */
             if (++WiFiErrorCount > 3) ESP.restart();
+        } else {
+            WiFiErrorCount = 0;  /* connected again: count only consecutive failures */
         }
         MQTTMessageUpdate();
     }

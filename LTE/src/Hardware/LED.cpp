@@ -2,12 +2,11 @@
  * @file LED.cpp
  * @brief NeoPixel animation state machine — DEFAULT / BLINK / FLASH modes.
  *
- * A single WS2812B on DATA_PIN is driven via FastLED.  LEDUpdate() advances
+ * A single WS2812B on DATA_PIN is driven with the core's rgbLedWrite().  LEDUpdate() advances
  * the state machine; it must be called from the main loop every iteration.
  */
 #include "LED.h"
 #include <Arduino.h>
-#include <FastLED.h>
 #include "Define.h"
 
 static char  Brightness       = 50;
@@ -19,11 +18,31 @@ static long  LEDUpdateInterval = 500;
 static long  SetLEDUpdate     = 0;
 static unsigned long LEDcurrentMillis = 0;
 
-CRGB leds[NUM_LEDS];
+/**
+ * @brief Show a hue (0-255) at a brightness (0-255) on the single WS2812.
+ * Drives the LED with the core's rgbLedWrite() (RMT, one pixel); a value of
+ * 0 brightness turns it off. Hue spans red -> green -> blue -> red.
+ */
+static void ledShow(uint8_t hue, uint8_t val) {
+  const uint8_t region = hue / 43;                    /* 6 regions of ~43 */
+  const uint8_t rem    = (uint8_t)((hue - region * 43) * 6);
+  const uint8_t up     = (uint16_t)val * rem / 255;
+  const uint8_t down   = val - up;
+  uint8_t r, g, b;
+  switch (region) {
+    case 0:  r = val;  g = up;   b = 0;    break;
+    case 1:  r = down; g = val;  b = 0;    break;
+    case 2:  r = 0;    g = val;  b = up;   break;
+    case 3:  r = 0;    g = down; b = val;  break;
+    case 4:  r = up;   g = 0;    b = val;  break;
+    default: r = val;  g = 0;    b = down; break;
+  }
+  rgbLedWrite(DATA_PIN, r, g, b);
+}
 
-/** @brief Initialise FastLED and attach the NeoPixel strip to DATA_PIN. */
+/** @brief Initialise the WS2812 on DATA_PIN (starts dark). */
 void LEDsetup() {
-    FastLED.addLeds<NEOPIXEL, DATA_PIN>(leds, NUM_LEDS);
+    ledShow(0, 0);  /* rgbLedWrite() sets up the RMT channel on first use */
 }
 
 /**
@@ -32,7 +51,7 @@ void LEDsetup() {
  */
 void LEDColor(char Value) {
   color = Value;
-  FastLED.showColor(CHSV(color, 255, Brightness));
+  ledShow((uint8_t)color, (uint8_t)Brightness);
 }
 
 /**
@@ -49,26 +68,26 @@ void LEDUpdate() {
     switch (Mode) {
       case LED_DEFAULT:
         LEDUpdateInterval = SetLEDUpdate;
-        FastLED.showColor(CHSV(color, 255, Brightness));
+        ledShow((uint8_t)color, (uint8_t)Brightness);
         break;
       case LED_BLINK:
         if (Stat == 1) {
           LEDUpdateInterval = SetLEDUpdate;
-          FastLED.showColor(CHSV(0, 0, 0));
+          ledShow(0, 0);
           Stat = 0;
         } else {
           Stat = 1;
-          FastLED.showColor(CHSV(color, 255, Brightness));
+          ledShow((uint8_t)color, (uint8_t)Brightness);
         }
         break;
       case LED_FLASH:
         if (Stat == 1) {
-          FastLED.showColor(CHSV(0, 0, 0));
+          ledShow(0, 0);
           Stat = 0;
           LEDUpdateInterval = SetLEDUpdate;
         } else {
           Stat = 1;
-          FastLED.showColor(CHSV(color, 255, Brightness));
+          ledShow((uint8_t)color, (uint8_t)Brightness);
           LEDUpdateInterval = 50;
         }
         break;
@@ -107,7 +126,7 @@ char GetLEDMode(void) {
  */
 void LEDBrightness(char Value) {
   Brightness = Value;
-  FastLED.showColor(CHSV(color, 255, Brightness));
+  ledShow((uint8_t)color, (uint8_t)Brightness);
 }
 
 /** @return Current hue value. */

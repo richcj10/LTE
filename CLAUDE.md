@@ -10,8 +10,8 @@ ESP32-based IoT device (Olimex ESP32-EVB or similar) with a SIM7070G LTE Cat-M1/
 |------|--------|
 | MCU | ESP32 (dual-core, Core 0 = cellular task, Core 1 = app) |
 | Modem | SIM7070G, firmware `1951B17SIM7070` |
-| SIM | Hologram (AT&T LTE), APN = `hologram` |
-| Serial | `Serial1` at 115200 baud, RX=GPIO17, TX=GPIO16 |
+| SIM | Hologram (roaming SIM: has registered on AT&T and on T-Mobile 310-260, Cat-M1 band 12), APN = `hologram` |
+| Serial | `Serial1` at 921600 baud (`CELL_BAUD`), RX=GPIO17, TX=GPIO16; the probe also tries 115200 (`CELL_BAUD_ALT`) and moves a modem found there back to 921600 |
 | Modem pins | `FONA_RST`, `FONA_PWRKEY` (defined in `Define.h`) |
 
 The modem library (`lib/SIM7000/Adafruit_FONA_LTE`) is used only for `fona.begin()`, `powerOn()`, `setNetworkSettings()`, `getSIMCCID()`, and the initial LTE-mode AT commands. All data-path AT commands (HTTPS, SMS, GPS) are sent directly over `Serial1`.
@@ -28,7 +28,7 @@ The modem library (`lib/SIM7000/Adafruit_FONA_LTE`) is used only for `fona.begin
 
 ## AT command reference
 
-**Manual:** SIM7070_SIM7080_SIM7090 Series AT Command Manual V1.03 (362 pages). Saved locally from a previous session — ask to re-fetch if needed.
+**Manual:** SIM7070_SIM7080_SIM7090 Series AT Command Manual **V1.05** (384 pages): `C:\Users\richc\Downloads\SIM7070_SIM7080_SIM7090-Series_AT-Command-Manual_V1.05.pdf`. The PDF is RC4-encrypted with no open password, so plain PDF readers in this environment cannot read it; decrypt it with Python (MD5 + RC4 from the standard library) and rebuild text lines from glyph positions. Email chapter: pp. 346–373.
 
 ### Verified commands (audited against manual)
 
@@ -79,6 +79,31 @@ AT+CMGS="<number>"               → wait for '>' prompt
 Response: +CMGS: <mr>  OK        → success (up to 60 s per spec)
 ```
 
+**Destination must be international format (`+1XXXXXXXXXX`).** The SIM is non-US (ICCID 8944…) and roams, so a bare 10-digit number is read as local to the SIM's home country: `+CMGS` still succeeds (the network accepted it) but the text never arrives. `smsSend()` adds `+1` to 10-digit and `1`+10-digit numbers. `+CMGS` means accepted, not delivered.
+
+### Email (SMTP via the modem's built-in client)
+
+Audited against AT Command Manual **V1.05, chapter 21 (pp. 346–373)**. All parameters are NO_SAVE.
+
+```
+AT+EMAILCID=0                    → bearer = AT+CNACT pdpidx (0-3)
+AT+EMAILTO=60                    → server response timeout, 10-120 s (default 30)
+AT+EMAILSSL=1,1,"",""            → <ssltype>,<index>,<ca list>,<certname> — ALL FOUR args
+                                   ssltype 0 none / 1 SSL (465) / 2 STARTTLS (587, SMTP only);
+                                   index = AT+CSSLCFG ctxindex 0-5; empty names = no cert check
+AT+SMTPSRV="smtp.gmail.com",465  → host max 64
+AT+SMTPAUTH=1,"user","password"  → max 64 / 64
+AT+SMTPFROM="addr","name"        → max 48 / 48
+AT+SMTPRCPT=0                    → delete all To entries;  AT+SMTPRCPT=0,0,"addr","name" (type 0 To/1 Cc/2 Bcc, index 0-4, max 48/48)
+AT+SMTPSUB="subject"             → max 512
+AT+SMTPBODY=<len>                → URC "DOWNLOAD", then exactly <len> bytes, then OK (max 4096)
+AT+SMTPSEND                      → OK, then +SMTPSEND:<code>
+```
+
+`+SMTPSEND` codes: 1 sent, 61 network error, 62 DNS resolve error, 63 SMTP TCP connection error, 64 server response timeout, 65 server response error, 66 not authenticated, 67 authentication failed, 68 bad recipient. Charset defaults to ASCII (`AT+SMTPCS`); any other charset needs subject and body in hex, so the firmware sends ASCII only.
+
+On hardware (firmware 1951B17SIM7070), everything through `AT+SMTPSUB` returns OK, including `AT+EMAILSSL=1,1,"",""`. `AT+SMTPRCPT=0` on an empty To list returns "operation not allowed", which is harmless. **`AT+SMTPBODY` counts a CR LF pair as one byte.** A 90-byte body with 4 CR LF breaks finished at 86 bytes, so no bytes were lost. Declare `<length>` = bytes sent − number of CR LF pairs. If the modem still never answers OK, the firmware feeds spaces one at a time and logs how many it needed, so the modem leaves data entry. **Working on hardware (2026-12-13):** Gmail on port 465 with an app password returned `+SMTPSEND: 1`. Gmail needs an app password, not the account password. Settings live in `/Emailconfig.json` on LittleFS, which the web server refuses to serve.
+
 ### GNSS
 
 ```
@@ -114,8 +139,11 @@ atWaitURC(urc, fail, timeoutMs)    // wait for URC (no command sent)
 ```cpp
 #define JOB_PUSHOVER  1
 #define JOB_SMS       2
-// CellJob.title[48]:   Pushover: title  | SMS: destination number
-// CellJob.message[128]: Pushover: body  | SMS: message text (≤160 chars)
+#define JOB_SMSDIAG   3
+#define JOB_EMAIL     4
+#define JOB_EMAILDIAG 5
+// CellJob.title[48]:   Pushover: title  | SMS: destination number | Email: subject
+// CellJob.message[128]: Pushover: body  | SMS: message text (≤160 chars) | Email: body
 ```
 
 Queue length 8. Non-blocking enqueue from any task. If modem is in sleep/off state, `_wakeRequested = true` triggers a wake.
@@ -138,11 +166,12 @@ ERROR ←───────────────────────�
 1. **Modem clock is 1980 on boot** — TLS handshakes fail until clock is set. `clockInit()` runs before any HTTPS call.
 2. **`AT+SHSSL=1` → "operation not allowed"** — must be `AT+SHSSL=1,""` (empty string second arg).
 3. **`AT+SHDISC` before SHREAD → "operation not allowed"** — `shDrainRead()` waits for `+SHREAD:` URC + OK before returning.
-4. **Serial1 was 9600, modem expects 115200** — now set correctly in `CellTaskStart()`.
+4. **Serial1 was 9600, modem expects 115200** — now runs at 921600 (`CELL_BAUD`, set in `CellTaskStart()` with a 4 KB RX buffer); the startup probe falls back to 115200 and moves the modem back up.
 5. **`cellTask()` was dead code** — it powered on the modem and then idled forever. Now calls `cellTask_full()`.
 6. **FONA library bypassed for data path** — `fona.*` methods still used for init sequence only. All AT+SH*, AT+CMGS, AT+CGNSPWR/INF go direct to Serial1.
 7. **`AT+CREG?` is 2G/GSM** — meaningless in LTE-only mode. Use `AT+CEREG?` for LTE registration.
-8. **`AT+CSQ` rssi=99** means "not detectable" — CS_WAIT_REG requires `csq != 99` before transitioning, ensuring signal before attempting bearer.
+8. **`AT+CSQ` rssi=99** means "not detectable", but the SIM7070 can report CSQ=99 while already registered on Cat-M1. CS_WAIT_REG therefore moves on as soon as `AT+CEREG?` says 1 or 5 and does **not** wait for CSQ (waiting on it lost a good link). CSQ reads normally once the bearer is up.
+9. **`AT+CCID` returns a padded ICCID** — a 19-digit ICCID comes back as 20 chars ending in filler `f`. `readCCID()` strips trailing `f`/`F` so `CellSIMString()` matches the Hologram dashboard.
 
 ### Signal/RSSI mapping (verified against spec p.65)
 
@@ -160,6 +189,7 @@ else   → 0 (unknown)
 void   CellTaskStart();                                      // call once in setup()
 bool   Pushover(const char* title, const char* message);     // non-blocking, queued
 bool   SendTextMsg(const char* number, const char* message); // non-blocking, queued
+bool   Email(const char* subject, const char* body);         // non-blocking, queued; To/server from config
 void   GPSenable(bool on);                                   // toggle GNSS receiver
 bool   GPShasFix();
 float  GPSlat();  float GPSlon();  float GPSspeed();  float GPSheading();  float GPSaltitude();

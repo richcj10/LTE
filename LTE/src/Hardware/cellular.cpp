@@ -95,6 +95,9 @@ enum CellState : uint8_t {
 
 #define JOB_PUSHOVER  1  /**< Pushover HTTPS notification job */
 #define JOB_SMS       2  /**< SMS message job */
+#define JOB_SMSDIAG   3  /**< SMS diagnostic AT queries (web SMS page) */
+#define JOB_EMAIL     4  /**< SMTP email job (modem's built-in email client) */
+#define JOB_EMAILDIAG 5  /**< Email diagnostic AT queries (web page) */
 #define JOB_QUEUE_LEN 8  /**< Maximum pending jobs */
 #define JOB_MAX_TRIES 6  /**< Delivery passes (each with internal retries) before a job is dropped */
 
@@ -102,11 +105,13 @@ enum CellState : uint8_t {
 struct CellJob {
   uint8_t type;
   uint8_t tries;        /**< Failed delivery passes so far */
-  char    title[48];    /**< Pushover: title string | SMS: destination number */
-  char    message[128]; /**< Pushover: body string  | SMS: message text (≤160 chars) */
+  uint16_t tag;         /**< Caller cookie passed to the done handler (0 = none) */
+  char    title[48];    /**< Pushover: title string | SMS: destination number | Email: subject */
+  char    message[128]; /**< Pushover: body string  | SMS: message text (≤160 chars) | Email: body */
 };
 
 static QueueHandle_t     _jobQueue = nullptr;
+static CellJobDoneFn     _jobDone  = nullptr;  /**< Called on core 0 when a tagged job settles */
 static SemaphoreHandle_t _mutex    = nullptr;
 
 /* ── Shared state (volatile where read from other tasks) ───────────────── */
@@ -126,6 +131,27 @@ static char              _simCCID[21]    = "\xe2\x80\x94";  /* em-dash until rea
 static char _lastPovrTitle[48]  = "\xe2\x80\x94";
 static bool _lastPovrOk         = false;
 static char _lastPovrStatus[40] = "No result yet";
+
+/* Last SMS result and SMS diagnostic report (web SMS page); guarded by _mutex */
+static char     _lastSmsTo[24]      = "";
+static bool     _lastSmsOk          = false;
+static char     _lastSmsStatus[96]  = "No result yet";
+static uint32_t _lastSmsAt          = 0;
+static char     _smsErr[96]         = "";      /**< Reason from the last failed smsSend() attempt */
+#define SMS_DIAG_SIZE 1400
+static char     _smsDiag[SMS_DIAG_SIZE] = "";
+static uint8_t  _smsDiagState       = 0;       /**< 0 = never run, 1 = queued/running, 2 = done */
+static uint32_t _smsDiagAt          = 0;
+
+/* Last email result and the email transcript (last send or diagnostics); guarded by _mutex */
+static char     _lastEmailSubj[48]   = "";
+static bool     _lastEmailOk         = false;
+static char     _lastEmailStatus[96] = "No result yet";
+static uint32_t _lastEmailAt         = 0;
+#define EMAIL_LOG_SIZE 1400
+static char     _emailLog[EMAIL_LOG_SIZE] = "";
+static uint8_t  _emailLogState       = 0;      /**< 0 = never run, 1 = queued/running, 2 = done */
+static uint32_t _emailLogAt          = 0;
 
 /* Heartbeat schedule (cell task only) */
 static bool     _hbEverSent        = false;  /**< false until the first status message is settled: due at once */
@@ -467,6 +493,9 @@ static void readCCID() {
   char ccid[21];
   size_t n = 0;
   while (n < sizeof(ccid) - 1 && isxdigit((unsigned char)p[n])) { ccid[n] = p[n]; n++; }
+  /* A 19-digit ICCID comes back padded to 20 with a filler 'f'; drop it so
+     the value matches the carrier's dashboard. */
+  while (n > 0 && (ccid[n - 1] == 'f' || ccid[n - 1] == 'F')) n--;
   ccid[n] = '\0';
   if (n < 18) {
     Log(ERROR, "SIM CCID: unexpected reply (%s)\n", atResp());
@@ -1021,15 +1050,35 @@ static void shDisconnect() {
  * @return @c true if +CMGS confirmation was received.
  */
 static bool smsSend(const char* number, const char* message) {
-  if (!atCmd("AT+CMGF=1", 3000)) return false;
+  if (!atCmd("AT+CMGF=1", 3000)) {
+    snprintf(_smsErr, sizeof(_smsErr), "CMGF=1: %s", atResp());
+    return false;
+  }
+
+  /* The SIM is non-US and roams, so its SMS centre reads a number without a
+     country code as local to the SIM's home country and drops it.  Send in
+     international form: 10 digits -> +1XXXXXXXXXX, 1XXXXXXXXXX -> +1XXXXXXXXXX.
+     Anything else (already "+...", or other lengths) is sent unchanged. */
+  char dest[24];
+  size_t len = strlen(number);
+  bool allDigits = len > 0;
+  for (size_t i = 0; i < len; i++)
+    if (!isdigit((unsigned char)number[i])) { allDigits = false; break; }
+  if (allDigits && len == 10)
+    snprintf(dest, sizeof(dest), "+1%s", number);
+  else if (allDigits && len == 11 && number[0] == '1')
+    snprintf(dest, sizeof(dest), "+%s", number);
+  else
+    strlcpy(dest, number, sizeof(dest));
 
   char cmd[64];
-  snprintf(cmd, sizeof(cmd), "AT+CMGS=\"%s\"", number);
+  snprintf(cmd, sizeof(cmd), "AT+CMGS=\"%s\"", dest);
   atSend(cmd);
   const int pr = atWaitPrompt(10000);
   if (pr != 1) {
     if (pr == 0) Serial1.write((uint8_t)0x1B);  /* ESC: abort data entry */
     Log(ERROR, "SMS: no prompt (%s)\n", atResp());
+    snprintf(_smsErr, sizeof(_smsErr), "no '>' prompt: %s", atResp());
     return false;
   }
 
@@ -1040,7 +1089,15 @@ static bool smsSend(const char* number, const char* message) {
 
   if (!atWaitURC("+CMGS:", nullptr, 60000)) {
     Log(ERROR, "SMS: submit failed (%s)\n", atResp());
+    snprintf(_smsErr, sizeof(_smsErr), "submit: %s", atResp());
     return false;
+  }
+  {
+    /* Keep "+CMGS: <mr>" (network message reference) for the web page. */
+    const char* p = strstr(_atRxBuf, "+CMGS:");
+    size_t n = 0;
+    while (p && p[n] && p[n] != '\r' && p[n] != '\n' && n < sizeof(_smsErr) - 1) n++;
+    snprintf(_smsErr, sizeof(_smsErr), "%.*s", (int)n, p ? p : "");
   }
   atWaitFinal(2000);  /* consume the trailing OK */
   return true;
@@ -1052,6 +1109,7 @@ static bool smsSend(const char* number, const char* message) {
  */
 static bool doSMSSend(const char* number, const char* message) {
   Log(NOTIFY, "SMS: sending to %s\n", number);
+  _smsErr[0] = '\0';
   bool ok = false;
   for (uint8_t attempt = 0; attempt < 2 && !ok; attempt++) {
     if (attempt > 0) {
@@ -1061,7 +1119,421 @@ static bool doSMSSend(const char* number, const char* message) {
     ok = smsSend(number, message);
   }
   Log(ok ? NOTIFY : ERROR, "SMS: %s to %s\n", ok ? "sent" : "FAILED", number);
+
+  xSemaphoreTake(_mutex, portMAX_DELAY);
+  strlcpy(_lastSmsTo, number, sizeof(_lastSmsTo));
+  _lastSmsOk = ok;
+  snprintf(_lastSmsStatus, sizeof(_lastSmsStatus), "%s%s%s",
+           ok ? "Accepted by network" : "FAILED", _smsErr[0] ? " - " : "", _smsErr);
+  _lastSmsAt = millis();
+  xSemaphoreGive(_mutex);
   return ok;
+}
+
+/**
+ * @brief Query everything that matters for SMS and store a text report.
+ *
+ * Read-only queries, except AT+CMGF=1 (text mode, which the SMS sender sets anyway).
+ * Each line is "<command>  ->  <response>" with [ERROR]/[TIMEOUT] marks.
+ */
+static void runSmsDiag() {
+  static const char* const cmds[] = {
+    "AT+CPIN?",    /* SIM ready */
+    "AT+CCID",     /* SIM ICCID */
+    "AT+CSQ",      /* signal */
+    "AT+CPSI?",    /* serving cell / RAT */
+    "AT+CEREG?",   /* LTE registration (1 home, 5 roaming) */
+    "AT+CGATT?",   /* packet attach */
+    "AT+COPS?",    /* operator */
+    "AT+CNMP?",    /* network mode (38 = LTE only) */
+    "AT+CMNB?",    /* Cat-M / NB-IoT preference */
+    "AT+CEMODE?",  /* UE mode: 2 = CS/PS mode 2 (combined attach, needed for SMS); may be unsupported */
+    "AT+CSCA?",    /* SMS centre address (from SIM) */
+    "AT+CSMS?",    /* SMS service support: <mt>,<mo>,<bm> */
+    "AT+CMGF=1",   /* text mode */
+    "AT+CSCS?",    /* character set */
+    "AT+CSMP?",    /* text-mode SMS parameters */
+    "AT+CPMS?",    /* message storage / usage */
+    "AT+CNUM",     /* own number (often blank on IoT SIMs) */
+  };
+  char* out = (char*)malloc(SMS_DIAG_SIZE);
+  if (!out) return;
+  size_t n = 0;
+  out[0] = 0;
+  for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++) {
+    atSend(cmds[i]);
+    const int r = atWaitFinal(strncmp(cmds[i], "AT+COPS", 7) == 0 ? 10000 : 4000);  /* COPS? can be slow */
+    const int w = snprintf(out + n, SMS_DIAG_SIZE - n, "%-12s -> %s%s\n", cmds[i], atResp(),
+                           r == 1 ? "" : (r < 0 ? "  [ERROR]" : "  [TIMEOUT]"));
+    if (w < 0 || (size_t)w >= SMS_DIAG_SIZE - n) { n = SMS_DIAG_SIZE - 1; break; }
+    n += w;
+  }
+  xSemaphoreTake(_mutex, portMAX_DELAY);
+  strlcpy(_smsDiag, out, sizeof(_smsDiag));
+  _smsDiagState = 2;
+  _smsDiagAt    = millis();
+  xSemaphoreGive(_mutex);
+  free(out);
+  Log(NOTIFY, "SMS diag: done\n");
+}
+
+/* ── Email via the modem's SMTP client (AT+EMAIL* / AT+SMTP*) ──────────── */
+/*
+ * Sequence (AT Command Manual V1.05, chapter 21, pp. 346-373):
+ *   AT+EMAILCID=0            bearer = AT+CNACT pdpidx 0 (range 0-3)
+ *   AT+EMAILTO=60            server response timeout, 10-120 s (default 30)
+ *   AT+EMAILSSL=<ssltype>,<index>,"<ca list>","<certname>"
+ *                            ssltype 0 = none, 1 = SSL (port 465), 2 = STARTTLS (SMTP only);
+ *                            index = AT+CSSLCFG ctxindex 0-5; empty names = no certificate check
+ *   AT+SMTPSRV="host",port   host max 64 chars
+ *   AT+SMTPAUTH=1,"user","password"          max 64 / 64
+ *   AT+SMTPFROM="addr","name"                max 48 / 48
+ *   AT+SMTPRCPT=0,0,"addr","name"            0 = To, index 0-4, max 48 / 48;
+ *                                            AT+SMTPRCPT=0 deletes every To entry
+ *   AT+SMTPSUB="subject"     max 512; ASCII unless AT+SMTPCS says otherwise (then hex)
+ *   AT+SMTPBODY=<len>        -> "DOWNLOAD", then exactly <len> bytes, then OK (max 4096)
+ *   AT+SMTPSEND              -> OK, then +SMTPSEND:<code>   (1 = sent)
+ * Parameters are NO_SAVE.  Every command and reply goes into a transcript
+ * shown on the web page; the Email diagnostics button runs the =? queries.
+ */
+
+#define EM_OK        1   /**< +SMTPSEND: 1 — accepted by the SMTP server */
+#define EM_LINK      0   /**< no data bearer / modem not answering (transient) */
+#define EM_DISABLED (-1) /**< email off or not configured (settled) */
+#define EM_SETUP    (-2) /**< modem rejected a setup command (settled: will not self-heal) */
+
+/** @brief Growing text transcript of one email run (heap buffer, EMAIL_LOG_SIZE). */
+struct EmLog {
+  char*  buf = nullptr;
+  size_t n   = 0;
+};
+
+static void emLogText(EmLog& L, const char* text) {
+  if (!L.buf || L.n >= EMAIL_LOG_SIZE - 1) return;
+  L.n += strlcpy(L.buf + L.n, text, EMAIL_LOG_SIZE - L.n);
+  if (L.n > EMAIL_LOG_SIZE - 1) L.n = EMAIL_LOG_SIZE - 1;
+}
+
+/** @brief Append "<shown>  -> <modem reply> [ERROR]" for the command just run. */
+static void emLogReply(EmLog& L, const char* shown, int r) {
+  if (!L.buf || L.n >= EMAIL_LOG_SIZE - 1) return;
+  const int w = snprintf(L.buf + L.n, EMAIL_LOG_SIZE - L.n, "%s  -> %s%s\n", shown, atResp(),
+                         r == 1 ? "" : (r < 0 ? "  [ERROR]" : "  [TIMEOUT]"));
+  if (w > 0) L.n = ((size_t)w >= EMAIL_LOG_SIZE - L.n) ? EMAIL_LOG_SIZE - 1 : L.n + w;
+}
+
+/** Last email step that failed, "<command> -> <reply>", for the status line (cell task only). */
+static char _emFailStep[80] = "";
+
+/** @brief Remember a failed step for the status line. */
+static void emNoteFail(const char* shown, int r) {
+  snprintf(_emFailStep, sizeof(_emFailStep), "%s -> %s", shown,
+           r == 0 ? "no answer" : atResp());
+}
+
+/**
+ * @brief Run one AT command and log it to the transcript.
+ * @param shown Text logged in place of @p cmd (to hide a password); nullptr = @p cmd.
+ * @return 1 = OK, -1 = error, 0 = timeout.
+ */
+static int emCmd(EmLog& L, const char* cmd, const char* shown, uint32_t timeoutMs) {
+  atSend(cmd);
+  const int r = atWaitFinal(timeoutMs);
+  emLogReply(L, shown ? shown : cmd, r);
+  if (r != 1) emNoteFail(shown ? shown : cmd, r);
+  return r;
+}
+
+/** @brief Copy the transcript to the shared report (web page) and free it. */
+static void emLogPublish(EmLog& L) {
+  xSemaphoreTake(_mutex, portMAX_DELAY);
+  strlcpy(_emailLog, L.buf ? L.buf : "(out of memory)", sizeof(_emailLog));
+  _emailLogState = 2;
+  _emailLogAt    = millis();
+  xSemaphoreGive(_mutex);
+  free(L.buf);
+  L.buf = nullptr;
+  L.n   = 0;
+}
+
+/**
+ * @brief Copy @p in as plain ASCII for an AT "..." string argument or the body.
+ *
+ * AT strings have no escape for '"', so it becomes '\''; control characters
+ * become spaces; non-ASCII bytes become '?' (the email charset is ASCII).
+ * @param len Size of @p out, including the terminator (caps the length).
+ */
+static void emQuote(const char* in, char* out, size_t len) {
+  size_t j = 0;
+  for (size_t i = 0; in && in[i] && j < len - 1; i++) {
+    const unsigned char c = (unsigned char)in[i];
+    out[j++] = (c == '"') ? '\'' : (c < 0x20 ? ' ' : (c > 0x7E ? '?' : (char)c));
+  }
+  out[j] = '\0';
+}
+
+/** @return Meaning of an +SMTPSEND code (manual V1.05, AT+SMTPSEND). */
+static const char* smtpCodeText(int code) {
+  switch (code) {
+    case 1:  return "sent";
+    case 61: return "network error";
+    case 62: return "DNS resolve error";
+    case 63: return "SMTP TCP connection error";
+    case 64: return "timeout of SMTP server response";
+    case 65: return "SMTP server response error";
+    case 66: return "not authenticated";
+    case 67: return "authentication failed - check login and app password";
+    case 68: return "bad recipient";
+    default: return "unknown code";
+  }
+}
+
+/** @return @c true if an email result is final (sent, or retrying cannot help). */
+static bool emailSettled(int code) {
+  return code == EM_OK || code == EM_DISABLED || code == EM_SETUP ||
+         code == 66 || code == 67 || code == 68;
+}
+
+/**
+ * @brief Wait for the AT+SMTPBODY "DOWNLOAD" data prompt.
+ * @return 1 = prompt, -1 = command rejected, 0 = timeout.
+ */
+static int emWaitBodyPrompt(uint32_t timeoutMs) {
+  const uint32_t t0 = millis();
+  for (;;) {
+    atRxPump();
+    if (strstr(_atRxBuf, "DOWNLOAD")) return 1;
+    if (atFinal(_atRxBuf) < 0) return -1;
+    if (millis() - t0 >= timeoutMs) return 0;
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+}
+
+/**
+ * @brief One SMTP send attempt through the modem.
+ * @return EM_OK, EM_LINK, EM_SETUP, or the +SMTPSEND failure code.
+ */
+static int smtpSendOnce(EmLog& L, const char* subject, const char* body) {
+  if (!bearerActivate(2)) {
+    emLogText(L, "No data bearer\n");
+    return EM_LINK;
+  }
+
+  /* Buffer sizes = the modem's maximum lengths + 1 (manual: server 64, login 64/64,
+     From and recipient address/name 48/48). */
+  char server[65], user[65], pass[65], from[49], to[49], name[24], subj[48];
+  emQuote(GetEmailServer().c_str(), server, sizeof(server));
+  emQuote(GetEmailUser().c_str(),   user,   sizeof(user));
+  emQuote(GetEmailPass().c_str(),   pass,   sizeof(pass));
+  emQuote(GetEmailFrom().c_str(),   from,   sizeof(from));
+  emQuote(GetEmailTo().c_str(),     to,     sizeof(to));
+  emQuote(_deviceName,              name,   sizeof(name));
+  emQuote(subject,                  subj,   sizeof(subj));
+  const unsigned port = GetEmailPort();
+  const int sslType = (port == 587) ? 2 : (port == 25 ? 0 : 1);  /* 2 = STARTTLS, 1 = SSL, 0 = none */
+
+  /* TLS context 1, as for HTTPS: TLS 1.2, don't fail on the modem clock. */
+  emCmd(L, "AT+CSSLCFG=\"sslversion\",1,3", nullptr, 3000);
+  emCmd(L, "AT+CSSLCFG=\"ignorertctime\",1,1", nullptr, 3000);
+
+  char cmd[200], shown[200];
+  if (emCmd(L, "AT+EMAILCID=0", nullptr, 3000) != 1) return EM_SETUP;
+  if (emCmd(L, "AT+EMAILTO=60", nullptr, 3000) != 1) return EM_SETUP;
+  /* Context 1; empty CA list and certificate name = no certificate check (as AT+SHSSL=1,""). */
+  snprintf(cmd, sizeof(cmd), "AT+EMAILSSL=%d,1,\"\",\"\"", sslType);
+  if (emCmd(L, cmd, nullptr, 3000) != 1) return EM_SETUP;
+
+  snprintf(cmd, sizeof(cmd), "AT+SMTPSRV=\"%s\",%u", server, port);
+  if (emCmd(L, cmd, nullptr, 3000) != 1) return EM_SETUP;
+
+  snprintf(cmd,   sizeof(cmd),   "AT+SMTPAUTH=1,\"%s\",\"%s\"", user, pass);
+  snprintf(shown, sizeof(shown), "AT+SMTPAUTH=1,\"%s\",\"********\"", user);
+  if (emCmd(L, cmd, shown, 3000) != 1) return EM_SETUP;
+
+  snprintf(cmd, sizeof(cmd), "AT+SMTPFROM=\"%s\",\"%s\"", from, name);
+  if (emCmd(L, cmd, nullptr, 3000) != 1) return EM_SETUP;
+
+  /* Clear old To entries. "operation not allowed" just means there were none, so it is
+     logged as information, not recorded as the failing step. */
+  atSend("AT+SMTPRCPT=0");
+  emLogReply(L, atWaitFinal(3000) == 1 ? "AT+SMTPRCPT=0 (clear To list)"
+                                       : "AT+SMTPRCPT=0 (clear To list: none to clear, OK)", 1);
+  snprintf(cmd, sizeof(cmd), "AT+SMTPRCPT=0,0,\"%s\",\"%s\"", to, to);
+  if (emCmd(L, cmd, nullptr, 3000) != 1) return EM_SETUP;
+
+  snprintf(cmd, sizeof(cmd), "AT+SMTPSUB=\"%s\"", subj);
+  if (emCmd(L, cmd, nullptr, 3000) != 1) return EM_SETUP;
+
+  /* Body: the message (ASCII), then a short signature line. */
+  /* Line breaks: every break is sent as CR LF, but the modem counts a CR LF pair as ONE
+     body byte (seen on hardware: 90 bytes with 4 breaks -> it finished at 86). So the
+     declared <length> is the byte count minus the number of breaks. */
+  char plain[128], text[256];
+  size_t k = 0;
+  for (size_t i = 0; body && body[i] && k < sizeof(plain) - 1; i++) {
+    const unsigned char c = (unsigned char)body[i];
+    if (c == '\r') continue;                       /* breaks are rebuilt as CR LF below */
+    plain[k++] = (c == '\n' || c == '\t' || (c >= 0x20 && c <= 0x7E)) ? (char)c : '?';
+  }
+  plain[k] = '\0';
+  char draft[200];
+  snprintf(draft, sizeof(draft), "%s\n\n-- \nSent by %s over LTE\n", plain, name);
+  size_t blen = 0, breaks = 0;
+  for (size_t i = 0; draft[i] && blen < sizeof(text) - 2; i++) {
+    if (draft[i] == '\n') { text[blen++] = '\r'; text[blen++] = '\n'; breaks++; }
+    else text[blen++] = draft[i];
+  }
+  text[blen] = '\0';
+  snprintf(cmd, sizeof(cmd), "AT+SMTPBODY=%u", (unsigned)(blen - breaks));
+  atSend(cmd);
+  const int pr = emWaitBodyPrompt(5000);
+  if (pr != 1) {
+    if (pr == 0) Serial1.write((uint8_t)0x1B);  /* ESC: leave data entry if the prompt was missed */
+    emLogReply(L, cmd, pr < 0 ? -1 : 0);
+    emNoteFail(cmd, pr < 0 ? -1 : 0);
+    return EM_SETUP;
+  }
+  /* The modem counts body bytes and answers OK at exactly <len>. Bytes lost at 921600
+     leave it waiting forever (seen on hardware), so: let it settle after the prompt,
+     then send in small paced chunks with the UART drained between them. */
+  vTaskDelay(pdMS_TO_TICKS(100));
+  atRxReset();
+  for (size_t off = 0; off < blen; off += 32) {
+    const size_t n = (blen - off < 32) ? blen - off : 32;
+    Serial1.write((const uint8_t*)text + off, n);
+    Serial1.flush();
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+  const int br = atWaitFinal(15000);
+  if (br != 1) {
+    emLogReply(L, "AT+SMTPBODY data", br);
+    emNoteFail("AT+SMTPBODY data", br);
+    if (br == 0) {
+      /* Still in data entry: the modem got fewer than <len> bytes. Feed spaces one at a
+         time and count how many it takes to finish. That count says what went wrong:
+         about <len> = the body never reached it; a few = bytes dropped on the UART. */
+      const size_t rxBefore = _atRxTotal;
+      size_t pad = 0;
+      int fr = 0;
+      while (pad < blen + 16 && fr == 0) {
+        Serial1.write((uint8_t)' ');
+        Serial1.flush();
+        pad++;
+        vTaskDelay(pdMS_TO_TICKS(15));
+        atRxPump();
+        fr = atFinal(_atRxBuf);
+      }
+      if (fr == 0) fr = atWaitFinal(2000);
+      char note[96];
+      snprintf(note, sizeof(note),
+               "  body %u bytes, modem sent back %u, needed %u more space(s) -> %s\n",
+               (unsigned)blen, (unsigned)rxBefore, (unsigned)pad,
+               fr == 1 ? "OK" : (fr < 0 ? "ERROR" : "still no answer"));
+      emLogText(L, note);
+      snprintf(_emFailStep, sizeof(_emFailStep), "SMTPBODY: sent %u, modem needed %u more (%s)",
+               (unsigned)blen, (unsigned)pad, fr == 1 ? "OK" : (fr < 0 ? "ERROR" : "no answer"));
+      atFlush();
+    }
+    return EM_SETUP;
+  }
+  emLogReply(L, cmd, 1);
+
+  /* Send: OK, then +SMTPSEND:<code> once the server has answered (EMAILTO bounds each wait). */
+  atSend("AT+SMTPSEND");
+  const bool got = atWaitURC("+SMTPSEND:", nullptr, 120000);
+  emLogReply(L, "AT+SMTPSEND", got ? 1 : (atFinal(_atRxBuf) < 0 ? -1 : 0));
+  if (!got) return EM_LINK;
+  const char* p = strstr(_atRxBuf, "+SMTPSEND:");
+  const int code = atoi(p + 10);
+  atWaitFinal(1000);  /* consume a trailing OK, if any */
+  return code;
+}
+
+/**
+ * @brief Send an email (2 attempts for transient failures) and record the outcome.
+ * @return EM_OK, EM_DISABLED, EM_LINK, EM_SETUP, or the +SMTPSEND failure code.
+ */
+static int doEmailSend(const char* subject, const char* body) {
+  int code;
+  char status[96];
+  EmLog L;
+  L.buf = (char*)malloc(EMAIL_LOG_SIZE);
+  if (L.buf) L.buf[0] = '\0';
+
+  if (!GetEmailEnabled()) {
+    code = EM_DISABLED;
+    strlcpy(status, "Disabled", sizeof(status));
+    emLogText(L, "Email is disabled in the settings.\n");
+  } else if (!GetEmailServer().length() || !GetEmailUser().length() ||
+             !GetEmailPass().length()   || !GetEmailTo().length()) {
+    code = EM_DISABLED;
+    snprintf(status, sizeof(status), "Not configured - missing:%s%s%s%s",
+             GetEmailServer().length() ? "" : " server",
+             GetEmailUser().length()   ? "" : " login",
+             GetEmailPass().length()   ? "" : " password",
+             GetEmailTo().length()     ? "" : " To");
+    emLogText(L, status);
+    emLogText(L, "\n");
+  } else {
+    Log(NOTIFY, "MAIL: sending \"%s\" to %s\n", subject, GetEmailTo().c_str());
+    code = EM_LINK;
+    for (uint8_t attempt = 1; attempt <= 2; attempt++) {
+      if (attempt > 1) {
+        Log(NOTIFY, "MAIL: retry\n");
+        emLogText(L, "--- retry ---\n");
+        vTaskDelay(pdMS_TO_TICKS(3000));
+      }
+      code = smtpSendOnce(L, subject, body);
+      if (emailSettled(code)) break;
+    }
+    if (code == EM_OK)         strlcpy(status, "Sent (+SMTPSEND: 1)", sizeof(status));
+    else if (code == EM_LINK)  strlcpy(status, "FAILED - no data link or no answer from the modem", sizeof(status));
+    else if (code == EM_SETUP) snprintf(status, sizeof(status), "FAILED at %s", _emFailStep);
+    else snprintf(status, sizeof(status), "FAILED - +SMTPSEND: %d (%s)", code, smtpCodeText(code));
+  }
+
+  const bool ok = (code == EM_OK);
+  Log(ok ? NOTIFY : ERROR, "MAIL: %s\n", status);
+  xSemaphoreTake(_mutex, portMAX_DELAY);
+  strlcpy(_lastEmailSubj,   subject, sizeof(_lastEmailSubj));
+  strlcpy(_lastEmailStatus, status,  sizeof(_lastEmailStatus));
+  _lastEmailOk = ok;
+  _lastEmailAt = millis();
+  xSemaphoreGive(_mutex);
+  emLogPublish(L);
+  return code;
+}
+
+/**
+ * @brief Ask the modem for its email settings and each email command's syntax.
+ *
+ * Read and test (=?) queries only; nothing is sent.
+ */
+static void runEmailDiag() {
+  static const char* const cmds[] = {
+    "AT+CNACT?",      /* data bearer (EMAILCID 0 = PDP context 0) */
+    "AT+CCLK?",       /* modem clock (TLS) */
+    "AT+EMAILCID?",
+    "AT+EMAILTO?",
+    "AT+EMAILSSL=?",  /* exact SSL syntax */
+    "AT+EMAILSSL?",
+    "AT+SMTPSRV=?",
+    "AT+SMTPAUTH=?",
+    "AT+SMTPFROM=?",
+    "AT+SMTPRCPT=?",
+    "AT+SMTPSUB=?",
+    "AT+SMTPBODY=?",
+    "AT+SMTPSEND=?",
+    "AT+SMTPCS=?",
+  };
+  EmLog L;
+  L.buf = (char*)malloc(EMAIL_LOG_SIZE);
+  if (L.buf) L.buf[0] = '\0';
+  emLogText(L, "Email diagnostics (syntax queries, nothing is sent)\n");
+  for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++)
+    emCmd(L, cmds[i], nullptr, 4000);
+  emLogPublish(L);
+  Log(NOTIFY, "MAIL diag: done\n");
 }
 
 /* ── GNSS ──────────────────────────────────────────────────────────────── */
@@ -1337,17 +1809,32 @@ static bool processJobs() {
   CellJob job;
   UBaseType_t n = uxQueueMessagesWaiting(_jobQueue);
   while (n-- > 0 && xQueueReceive(_jobQueue, &job, 0) == pdTRUE) {
-    bool done = true;
-    if (job.type == JOB_PUSHOVER) done = povrSettled(doHTTPPushover(job.title, job.message));
-    else if (job.type == JOB_SMS) done = doSMSSend(job.title, job.message);
+    bool done = true, sent = false;
+    if (job.type == JOB_PUSHOVER) {
+      const int st = doHTTPPushover(job.title, job.message);
+      done = povrSettled(st);
+      sent = (st == 200);
+    } else if (job.type == JOB_SMS) {
+      done = sent = doSMSSend(job.title, job.message);
+    } else if (job.type == JOB_SMSDIAG) {
+      runSmsDiag();
+    } else if (job.type == JOB_EMAIL) {
+      const int code = doEmailSend(job.title, job.message);
+      done = emailSettled(code);
+      sent = (code == EM_OK);
+    } else if (job.type == JOB_EMAILDIAG) {
+      runEmailDiag();
+    }
     if (done) {
       _linkFailStreak = 0;
+      if (job.tag && _jobDone) _jobDone(job.tag, sent);
       continue;
     }
 
     job.tries++;
     if (job.tries >= JOB_MAX_TRIES) {
       Log(ERROR, "Cell: giving up on \"%s\" after %d tries\n", job.title, job.tries);
+      if (job.tag && _jobDone) _jobDone(job.tag, false);
     } else {
       const uint32_t hold = (job.tries < 2) ? 0
                           : umin32(JOB_RETRY_MS << (job.tries - 2), JOB_RETRY_MAX_MS);
@@ -1356,8 +1843,10 @@ static bool processJobs() {
       if (xQueueSendToFront(_jobQueue, &job, 0) == pdTRUE)
         Log(NOTIFY, "Cell: \"%s\" will be retried (try %d/%d) in %lu s\n",
             job.title, job.tries + 1, JOB_MAX_TRIES, (unsigned long)(hold / 1000UL));
-      else
+      else {
         Log(ERROR, "Cell: queue full -- \"%s\" dropped\n", job.title);
+        if (job.tag && _jobDone) _jobDone(job.tag, false);
+      }
     }
     ok = false;
     break;
@@ -1772,10 +2261,12 @@ void CellTaskStart() {
 }
 
 /** @brief Queue a job (non-blocking) and wake the modem if it is not online. */
-static bool enqueueJob(uint8_t type, const char* a, const char* b, const char* tag) {
+static bool enqueueJob(uint8_t type, const char* a, const char* b, const char* tag,
+                       uint16_t cookie = 0) {
   if (!_jobQueue) return false;
   CellJob job = {};
   job.type = type;
+  job.tag  = cookie;
   strlcpy(job.title,   a ? a : "", sizeof(job.title));
   strlcpy(job.message, b ? b : "", sizeof(job.message));
   if (xQueueSend(_jobQueue, &job, 0) != pdTRUE) {
@@ -1798,6 +2289,91 @@ bool Pushover(const char* title, const char* message) {
 /** @brief Queue an SMS job (non-blocking).  Wakes the modem if sleeping. */
 bool SendTextMsg(const char* number, const char* message) {
   return enqueueJob(JOB_SMS, number, message, "SMS");
+}
+
+/** @brief Pushover() with a caller tag reported to the CellSetJobDoneHandler() callback. */
+bool PushoverTagged(const char* title, const char* message, uint16_t tag) {
+  return enqueueJob(JOB_PUSHOVER, title, message, "POVR", tag);
+}
+
+/** @brief SendTextMsg() with a caller tag reported to the CellSetJobDoneHandler() callback. */
+bool SendTextMsgTagged(const char* number, const char* message, uint16_t tag) {
+  return enqueueJob(JOB_SMS, number, message, "SMS", tag);
+}
+
+/** @brief Queue the SMS diagnostic (wakes the modem if needed).  Result via CellSmsDiag(). */
+bool CellSmsDiagRequest() {
+  if (!enqueueJob(JOB_SMSDIAG, "SMS diag", "", "SMSDIAG")) return false;
+  xSemaphoreTake(_mutex, portMAX_DELAY);
+  _smsDiagState = 1;
+  xSemaphoreGive(_mutex);
+  return true;
+}
+
+/** @brief Queue an email to the configured recipient (non-blocking).  Wakes the modem if sleeping. */
+bool Email(const char* subject, const char* body) {
+  return enqueueJob(JOB_EMAIL, subject, body, "MAIL");
+}
+
+/** @brief Email() with a caller tag reported to the CellSetJobDoneHandler() callback. */
+bool EmailTagged(const char* subject, const char* body, uint16_t tag) {
+  return enqueueJob(JOB_EMAIL, subject, body, "MAIL", tag);
+}
+
+/** @brief Queue the email diagnostic (wakes the modem if needed).  Result via CellEmailLog(). */
+bool CellEmailDiagRequest() {
+  if (!enqueueJob(JOB_EMAILDIAG, "Email diag", "", "MAILDIAG")) return false;
+  xSemaphoreTake(_mutex, portMAX_DELAY);
+  _emailLogState = 1;
+  xSemaphoreGive(_mutex);
+  return true;
+}
+
+/** @brief Copy the email transcript: last send or diagnostics (state 0 never run, 1 pending, 2 done). */
+void CellEmailLog(char* out, size_t len, uint8_t* state, uint32_t* ageMs) {
+  xSemaphoreTake(_mutex, portMAX_DELAY);
+  strlcpy(out, _emailLog, len);
+  *state = _emailLogState;
+  *ageMs = _emailLogAt ? millis() - _emailLogAt : 0;
+  xSemaphoreGive(_mutex);
+}
+
+/** @brief Copy the last email subject, outcome and status (age 0 = none yet). */
+void CellLastEmail(char* subjOut, size_t subjLen, bool* okOut, char* statusOut, size_t statusLen,
+                   uint32_t* ageMs) {
+  xSemaphoreTake(_mutex, portMAX_DELAY);
+  strlcpy(subjOut,   _lastEmailSubj,   subjLen);
+  strlcpy(statusOut, _lastEmailStatus, statusLen);
+  *okOut = _lastEmailOk;
+  *ageMs = _lastEmailAt ? millis() - _lastEmailAt : 0;
+  xSemaphoreGive(_mutex);
+}
+
+/** @brief Copy the SMS diagnostic report (state 0 never run, 1 pending, 2 done; age in ms). */
+void CellSmsDiag(char* out, size_t len, uint8_t* state, uint32_t* ageMs) {
+  xSemaphoreTake(_mutex, portMAX_DELAY);
+  strlcpy(out, _smsDiag, len);
+  *state = _smsDiagState;
+  *ageMs = _smsDiagAt ? millis() - _smsDiagAt : 0;
+  xSemaphoreGive(_mutex);
+}
+
+/** @brief Copy the last SMS destination, outcome and status (age 0 = none yet). */
+void CellLastSms(char* toOut, bool* okOut, char* statusOut, uint32_t* ageMs) {
+  xSemaphoreTake(_mutex, portMAX_DELAY);
+  strlcpy(toOut, _lastSmsTo, 24);
+  *okOut = _lastSmsOk;
+  strlcpy(statusOut, _lastSmsStatus, 96);
+  *ageMs = _lastSmsAt ? millis() - _lastSmsAt : 0;
+  xSemaphoreGive(_mutex);
+}
+
+/** @brief Register the delivery callback for tagged jobs (one handler; nullptr to clear). */
+void CellSetJobDoneHandler(CellJobDoneFn fn) { _jobDone = fn; }
+
+/** @return Free slots in the job queue. */
+uint8_t CellJobsFree() {
+  return _jobQueue ? (uint8_t)uxQueueSpacesAvailable(_jobQueue) : 0;
 }
 
 /** @brief Request GPS receiver enable/disable (applied in CS_IDLE; wakes a sleeping modem). */
