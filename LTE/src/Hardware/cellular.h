@@ -64,12 +64,16 @@ uint8_t CellJobsFree();
 /** @brief Queue the SMS diagnostic AT queries (wakes the modem).  @return false if the queue is full. */
 bool    CellSmsDiagRequest();
 /**
- * @brief Copy the SMS diagnostic report.
- * @param out   Buffer for the text report (≥1400 bytes for the full report).
- * @param state 0 = never run, 1 = queued/running, 2 = done.
- * @param ageMs Time since the report was produced (0 if never).
+ * @brief Copy the shared diagnostics output: whichever of SMS diagnostics, email
+ *        diagnostics or the last email send transcript ran last.
+ * @param out      Buffer for the text (≥1400 bytes for the full output).
+ * @param titleOut What produced it, e.g. "SMS diagnostics" (≥40 bytes); "" when empty.
+ * @param state    0 = empty, 1 = queued/running, 2 = done.
+ * @param ageMs    Time since the output was produced (0 if never).
  */
-void    CellSmsDiag(char* out, size_t len, uint8_t* state, uint32_t* ageMs);
+void    CellDiag(char* out, size_t len, char* titleOut, size_t titleLen, uint8_t* state, uint32_t* ageMs);
+/** @brief Clear the shared diagnostics output (a run in progress still publishes when it ends). */
+void    CellDiagClear();
 /**
  * @brief Last SMS attempt: destination (24 B), accepted flag, status text (96 B, includes the
  *        +CMGS reference or the modem's error), and age in ms (0 = no SMS sent since boot).
@@ -89,15 +93,8 @@ void    CellLastSms(char* toOut, bool* okOut, char* statusOut, uint32_t* ageMs);
 bool    Email(const char* subject, const char* body);
 /** @brief Email() whose outcome is reported to the CellJobDoneFn with @p tag (non-zero). */
 bool    EmailTagged(const char* subject, const char* body, uint16_t tag);
-/** @brief Queue the email syntax/diagnostic AT queries (wakes the modem).  @return false if the queue is full. */
+/** @brief Queue the email syntax/diagnostic AT queries (wakes the modem).  Output via CellDiag(). */
 bool    CellEmailDiagRequest();
-/**
- * @brief Copy the email transcript: every AT command and reply of the last send or diagnostic run.
- * @param out   Buffer (≥1400 bytes for the full transcript).
- * @param state 0 = never run, 1 = diagnostics queued/running, 2 = done.
- * @param ageMs Time since the transcript was produced (0 if never).
- */
-void    CellEmailLog(char* out, size_t len, uint8_t* state, uint32_t* ageMs);
 /** @brief Last email attempt: subject, sent flag, status text, and age in ms (0 = none since boot). */
 void    CellLastEmail(char* subjOut, size_t subjLen, bool* okOut, char* statusOut, size_t statusLen,
                       uint32_t* ageMs);

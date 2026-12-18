@@ -7,6 +7,7 @@
  */
 #include "Functions.h"
 #include <WiFi.h>
+#include <esp_mac.h>
 #include "Hardware/LED.h"
 #include "Hardware/FuelGauge.h"
 #include "Hardware/cellular.h"
@@ -69,21 +70,21 @@ char Startup(bool WifiEnable, bool LTEEnable) {
 }
 
 /**
- * @brief Build the unique device name from the last 5 MAC nibbles.
+ * @brief Build the unique device name from the last 3 bytes of the Wi-Fi station MAC.
  *
- * Format: @c "ESPPLC-LTE-XXXXX" where XXXXX is the tail of the WiFi MAC.
+ * Format: @c "ESPPLC-LTE-A1B2C3".  The MAC is read from eFuse with esp_read_mac(), which
+ * works before Wi-Fi starts.  (WiFi.macAddress() returns 00:00:00:00:00:00 until the
+ * Wi-Fi driver is up, which gave every board the name "ESPPLC-LTE-00:00".)
  * Must be called before CellTaskStart() as the cellular task copies this name.
  */
 void UniqueName() {
-    String Mac = WiFi.macAddress();
-    int Len = Mac.length();
-    UN  = "ESPPLC-LTE-";
-    UN += Mac.charAt(Len - 5);
-    UN += Mac.charAt(Len - 4);
-    UN += Mac.charAt(Len - 3);
-    UN += Mac.charAt(Len - 2);
-    UN += Mac.charAt(Len - 1);
-    Log(LOG, "Device: %s\n", UN.c_str());
+    uint8_t mac[6] = {0};
+    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    char name[24];
+    snprintf(name, sizeof(name), "ESPPLC-LTE-%02X%02X%02X", mac[3], mac[4], mac[5]);
+    UN = name;
+    Log(LOG, "Device: %s (MAC %02X:%02X:%02X:%02X:%02X:%02X)\n", name,
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 }
 
 /** @return Device unique name string (populated by UniqueName()). */

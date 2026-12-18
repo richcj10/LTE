@@ -42,9 +42,10 @@ static unsigned long _apStartTime = 0;
 static void startAP() {
   _apMode      = true;
   _apStartTime = millis();
-  String macSuffix = WiFi.macAddress().substring(12);
-  macSuffix.replace(":", "");
-  String apSSID = String(AP_SSID_PREFIX) + "-" + macSuffix;
+  /* MAC suffix from the unique name ("ESPPLC-LTE-A1B2C3" -> "A1B2C3"), read from eFuse:
+     WiFi.macAddress() is all zeros here when Wi-Fi has not been started yet. */
+  String un = GetUniqueName();
+  String apSSID = String(AP_SSID_PREFIX) + "-" + un.substring(un.lastIndexOf('-') + 1);
   WiFi.mode(WIFI_AP);
   WiFi.softAP(apSSID.c_str(), AP_PASSWORD);
   IPAddress apIP = WiFi.softAPIP();

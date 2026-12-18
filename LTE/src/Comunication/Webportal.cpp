@@ -304,17 +304,12 @@ static void handlePostCellConfig(AsyncWebServerRequest* req, uint8_t* data, size
 
 /* ── SMS page ───────────────────────────────────────────────────────────── */
 
-/** @brief GET /api/sms — saved number, last SMS result, diagnostic report, queue/link state. */
+/** @brief GET /api/sms — saved number, last SMS result, queue/link state. */
 static void handleApiSms(AsyncWebServerRequest* req) {
     char to[24], status[96];
     bool ok = false;
     uint32_t age = 0;
     CellLastSms(to, &ok, status, &age);
-
-    char* report = (char*)malloc(1400);
-    uint8_t dState = 0;
-    uint32_t dAge = 0;
-    if (report) CellSmsDiag(report, 1400, &dState, &dAge);
 
     JsonDocument doc;
     doc["number"]    = GetSMSNumber();
@@ -326,12 +321,35 @@ static void handleApiSms(AsyncWebServerRequest* req) {
     last["ok"]     = ok;
     last["status"] = status;
     last["ageS"]   = age / 1000;
-    JsonObject d   = doc["diag"].to<JsonObject>();
-    d["state"]  = (pendingSmsDiag && dState != 1) ? 1 : dState;
-    d["ageS"]   = dAge / 1000;
-    d["report"] = report ? report : "";
+    sendJson(req, doc);
+}
+
+/** @brief GET /api/diag — the shared diagnostics output (SMS diag, email diag or email send). */
+static void handleApiDiag(AsyncWebServerRequest* req) {
+    char* report = (char*)malloc(1400);
+    char title[40] = "";
+    uint8_t state = 0;
+    uint32_t age = 0;
+    if (report) CellDiag(report, 1400, title, sizeof(title), &state, &age);
+
+    JsonDocument doc;
+    doc["connected"] = CellIsConnected();
+    doc["cellState"] = CellStateStr();
+    /* A request still waiting for WebHandel() to hand it to the cell task counts as running. */
+    if (pendingSmsDiag)        { strlcpy(title, "SMS diagnostics",   sizeof(title)); state = 1; }
+    else if (pendingEmailDiag) { strlcpy(title, "Email diagnostics", sizeof(title)); state = 1; }
+    doc["title"]     = title;
+    doc["state"]     = state;
+    doc["ageS"]      = age / 1000;
+    doc["report"]    = report ? report : "(out of memory)";
     free(report);
     sendJson(req, doc);
+}
+
+/** @brief POST /api/diag/clear — clear the shared diagnostics output. */
+static void handleApiDiagClear(AsyncWebServerRequest* req) {
+    CellDiagClear();
+    req->send(200, "application/json", "{\"ok\":true}");
 }
 
 /** @brief POST /api/sms/diag — queue the SMS diagnostic AT queries. */
@@ -412,17 +430,12 @@ static void handlePostEmail(AsyncWebServerRequest* req, uint8_t* data, size_t le
     req->send(200, "application/json", "{\"ok\":true}");
 }
 
-/** @brief GET /api/email — last email result and the transcript of the last send or diagnostics. */
+/** @brief GET /api/email — last email result (its transcript is in /api/diag). */
 static void handleApiEmail(AsyncWebServerRequest* req) {
     char subj[48], status[96];
     bool ok = false;
     uint32_t age = 0;
     CellLastEmail(subj, sizeof(subj), &ok, status, sizeof(status), &age);
-
-    char* report = (char*)malloc(1400);
-    uint8_t lState = 0;
-    uint32_t lAge = 0;
-    if (report) CellEmailLog(report, 1400, &lState, &lAge);
 
     JsonDocument doc;
     doc["connected"] = CellIsConnected();
@@ -432,11 +445,6 @@ static void handleApiEmail(AsyncWebServerRequest* req) {
     last["ok"]      = ok;
     last["status"]  = status;
     last["ageS"]    = age / 1000;
-    JsonObject d    = doc["log"].to<JsonObject>();
-    d["state"]  = (pendingEmailDiag && lState != 1) ? 1 : lState;
-    d["ageS"]   = lAge / 1000;
-    d["report"] = report ? report : "";
-    free(report);
     sendJson(req, doc);
 }
 
@@ -616,10 +624,11 @@ void WebStart() {
     server.on("/api/email/diag", HTTP_POST, handleApiEmailDiag);
     server.on("/api/email/test", HTTP_POST, [](AsyncWebServerRequest* req){},
         NULL, handleApiEmailTest);
+    server.on("/api/diag",       HTTP_GET,  handleApiDiag);
+    server.on("/api/diag/clear", HTTP_POST, handleApiDiagClear);
 
-    /* Holds the SMTP password in plain text: never serve it (registered before serveStatic). */
-    server.on("/Emailconfig.json", HTTP_ANY, [](AsyncWebServerRequest* req){ req->send(404); });
-
+    /* Config JSON files (with secrets) are served as-is for the portal's Backup / Restore
+       cards. The device is meant for a private network, and the portal listens on Wi-Fi only. */
     server.serveStatic("/", LittleFS, "/");
     server.onNotFound([](AsyncWebServerRequest* req){ req->send(404); });
 

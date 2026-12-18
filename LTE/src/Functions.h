@@ -42,8 +42,8 @@ void DebugPrint();
 /**
  * @brief Derive and store the unique device name from the MAC address.
  *
- * Name format: @c "ESPPLC-LTE-XXXXX" where XXXXX is the last 5 nibbles
- * of the Wi-Fi MAC address.
+ * Name format: @c "ESPPLC-LTE-XXXXXX" where XXXXXX is the last 3 bytes (hex)
+ * of the Wi-Fi station MAC address, read from eFuse.
  */
 void UniqueName();
 
@@ -51,7 +51,7 @@ void UniqueName();
 void LTELoop();
 
 /**
- * @return Device unique name string, e.g. @c "ESPPLC-LTE-A1B2C".
+ * @return Device unique name string, e.g. @c "ESPPLC-LTE-A1B2C3".
  *  Empty string until UniqueName() has been called.
  */
 String GetUniqueName();

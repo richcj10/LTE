@@ -387,17 +387,6 @@
       </div>
 
       <div class="card">
-        <div class="card-title">SMS Diagnostics</div>
-        <div class="btn-row">
-          <button class="btn" onclick="runSmsDiag()" id="sms-diag-btn">Run Diagnostics</button>
-          <span id="sms-link-badge" class="badge badge-grey">—</span>
-          <span class="status-text" id="sms-diag-msg"></span>
-        </div>
-        <div class="terminal" id="sms-diag-out" style="margin-top:10px;min-height:120px;white-space:pre;overflow-x:auto;"></div>
-        <div id="sms-diag-hints" style="margin-top:10px;font-size:.85em;"></div>
-      </div>
-
-      <div class="card">
         <div class="card-title">Email (SMTP via modem)</div>
         <div class="form-row">
           <label>Enabled</label>
@@ -437,7 +426,6 @@
           <button class="btn" onclick="saveEmail()">Save</button>
           <button class="btn-ghost" onclick="loadEmail()">Reload</button>
           <button class="btn-ghost" onclick="testEmail()" id="em-test-btn">Send Test</button>
-          <button class="btn-ghost" onclick="runEmailDiag()" id="em-diag-btn">Diagnostics</button>
           <span class="status-text" id="em-msg"></span>
         </div>
         <div style="margin-top:10px;padding:8px;background:var(--surface);border-radius:6px;font-size:.85em;">
@@ -446,10 +434,36 @@
           <span id="em-last-badge" class="badge badge-grey" style="margin-left:8px;">—</span>
           <div id="em-last-status" style="margin-top:6px;word-break:break-all;color:var(--muted);"></div>
         </div>
-        <div style="margin-top:10px;font-size:.85em;color:var(--muted);">
-          Modem log <span id="em-log-age"></span>
+      </div>
+      <div class="card">
+        <div class="card-title">Email Backup / Restore</div>
+        <div class="btn-row">
+          <a href="/Emailconfig.json" download style="text-decoration:none;">
+            <button class="btn-ghost" type="button">&#11123; Download Config</button>
+          </a>
+          <input type="file" id="em-json-file" accept=".json" style="display:none" onchange="importEmailJson(this)">
+          <button class="btn-ghost" onclick="document.getElementById('em-json-file').click()">&#128194; Load Config JSON</button>
         </div>
-        <div class="terminal" id="em-log" style="margin-top:4px;min-height:120px;white-space:pre;overflow-x:auto;"></div>
+        <div style="margin-top:8px;"><span class="status-text" id="em-import-msg"></span></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Diagnostics</div>
+        <div class="btn-row">
+          <button class="btn" onclick="runDiag('sms')" id="diag-sms-btn">SMS Diagnostics</button>
+          <button class="btn" onclick="runDiag('email')" id="diag-email-btn">Email Diagnostics</button>
+          <button class="btn-ghost" onclick="resetDiag()" id="diag-reset-btn">Reset</button>
+          <span id="diag-link-badge" class="badge badge-grey">—</span>
+        </div>
+        <div style="margin-top:8px;font-size:.85em;color:var(--muted);">
+          <span id="diag-title" style="font-weight:500;color:inherit;"></span>
+          <span class="status-text" id="diag-msg"></span>
+        </div>
+        <div style="font-size:.8em;color:var(--muted);margin-top:4px;">
+          Shows the last diagnostics run or email send transcript, whichever ran last.
+        </div>
+        <div class="terminal" id="diag-out" style="margin-top:8px;min-height:120px;white-space:pre;overflow-x:auto;"></div>
+        <div id="diag-hints" style="margin-top:10px;font-size:.85em;"></div>
       </div>
     </div>
 
@@ -477,7 +491,7 @@ var _tabLoaders = {
   ota:    loadOTA,
   wifi:   loadWifi,
   mqtt:   loadMqtt,
-  notif:  function() { loadPushover(); loadSms(); loadEmail(); }
+  notif:  function() { loadPushover(); loadSms(); loadEmail(); loadDiag(); }
 };
 
 var _pollIntervals = {
@@ -929,8 +943,6 @@ function loadSms() {
   fetch('/api/sms', { cache: 'no-store' }).then(function(r) { return r.json(); }).then(function(d) {
     var num = document.getElementById('sms-number');
     if (document.activeElement !== num) num.value = d.number || '';
-    badge('sms-link-badge', d.connected ? 'LTE connected' : (d.cellState || 'Offline'),
-          d.connected ? 'badge-green' : 'badge-yellow');
 
     var L = d.last || {};
     document.getElementById('sms-last-to').textContent = L.ageS ? (L.to + ' · ' + smsAge(L.ageS)) : '—';
@@ -939,22 +951,8 @@ function loadSms() {
     b.className   = 'badge ' + (!L.ageS ? 'badge-grey' : (L.ok ? 'badge-green' : 'badge-red'));
     document.getElementById('sms-last-status').textContent = L.ageS ? L.status : '';
 
-    var D = d.diag || {};
-    var out = document.getElementById('sms-diag-out');
-    if (D.state === 1) {
-      setMsg('sms-diag-msg', 'Running… (wakes the modem if it is asleep)');
-      document.getElementById('sms-diag-btn').disabled = true;
-    } else {
-      document.getElementById('sms-diag-btn').disabled = false;
-      if (D.state === 2) setMsg('sms-diag-msg', 'Report from ' + smsAge(D.ageS || 1));
-      else setMsg('sms-diag-msg', '');
-    }
-    out.textContent = D.report || (D.state === 1 ? '' : 'No report yet — press Run Diagnostics.');
-    document.getElementById('sms-diag-hints').innerHTML = D.report ? smsHints(D.report) : '';
-
-    /* keep polling while something is in flight */
-    var busy = D.state === 1 || Date.now() < _smsWatchUntil;
-    if (busy && _activeTab === 'notif') { clearTimeout(_smsPoll); _smsPoll = setTimeout(loadSms, 2000); }
+    /* keep polling while a test SMS is in flight */
+    if (Date.now() < _smsWatchUntil && _activeTab === 'notif') { clearTimeout(_smsPoll); _smsPoll = setTimeout(loadSms, 2000); }
   }).catch(function() {});
 }
 
@@ -985,12 +983,45 @@ function testSms() {
     .catch(function() { setMsg('sms-msg', 'Request failed', true); btn.disabled = false; });
 }
 
-function runSmsDiag() {
-  document.getElementById('sms-diag-btn').disabled = true;
-  setMsg('sms-diag-msg', 'Queued…');
-  fetch('/api/sms/diag', { method: 'POST' })
-    .then(function() { setTimeout(loadSms, 1000); })
-    .catch(function() { setMsg('sms-diag-msg', 'Request failed', true); document.getElementById('sms-diag-btn').disabled = false; });
+/* ── Diagnostics (one shared output: SMS diag, email diag, email send) ── */
+var _diagPoll = null, _diagWatchUntil = 0;
+
+function loadDiag() {
+  fetch('/api/diag', { cache: 'no-store' }).then(function(r) { return r.json(); }).then(function(d) {
+    badge('diag-link-badge', d.connected ? 'LTE connected' : (d.cellState || 'Offline'),
+          d.connected ? 'badge-green' : 'badge-yellow');
+    var running = d.state === 1;
+    ['diag-sms-btn', 'diag-email-btn', 'diag-reset-btn'].forEach(function(id) {
+      document.getElementById(id).disabled = running;
+    });
+    document.getElementById('diag-title').textContent = d.title || '';
+    if (running)           setMsg('diag-msg', 'running… (wakes the modem if it is asleep)');
+    else if (d.state === 2) setMsg('diag-msg', '· ' + smsAge(d.ageS || 1));
+    else                   setMsg('diag-msg', '');
+    document.getElementById('diag-out').textContent =
+      d.report || (running ? '' : 'Empty. Run SMS or Email Diagnostics, or Send Test on the Email card.');
+    document.getElementById('diag-hints').innerHTML =
+      (d.title === 'SMS diagnostics' && d.report && !running) ? smsHints(d.report) : '';
+
+    if ((running || Date.now() < _diagWatchUntil) && _activeTab === 'notif') {
+      clearTimeout(_diagPoll); _diagPoll = setTimeout(loadDiag, 2000);
+    }
+  }).catch(function() {});
+}
+
+function runDiag(kind) {
+  document.getElementById('diag-sms-btn').disabled   = true;
+  document.getElementById('diag-email-btn').disabled = true;
+  setMsg('diag-msg', 'Queued…');
+  fetch('/api/' + kind + '/diag', { method: 'POST' })
+    .then(function() { _diagWatchUntil = Date.now() + 180000; setTimeout(loadDiag, 1000); })
+    .catch(function() { setMsg('diag-msg', 'Request failed', true); loadDiag(); });
+}
+
+function resetDiag() {
+  fetch('/api/diag/clear', { method: 'POST' })
+    .then(function() { _diagWatchUntil = 0; loadDiag(); })
+    .catch(function() { setMsg('diag-msg', 'Request failed', true); });
 }
 
 /* ── Email (SMTP via modem) ─────────────────────────────────── */
@@ -1018,15 +1049,7 @@ function loadEmailStatus() {
     b.className   = 'badge ' + (!L.ageS ? 'badge-grey' : (L.ok ? 'badge-green' : 'badge-red'));
     document.getElementById('em-last-status').textContent = L.ageS ? L.status : '';
 
-    var G = d.log || {};
-    document.getElementById('em-diag-btn').disabled = (G.state === 1);
-    document.getElementById('em-log-age').textContent =
-      G.state === 1 ? '(running… wakes the modem if it is asleep)' : (G.state === 2 ? '(' + smsAge(G.ageS || 1) + ')' : '');
-    document.getElementById('em-log').textContent =
-      G.report || (G.state === 1 ? '' : 'No log yet. Send Test or Diagnostics fills this in.');
-
-    var busy = G.state === 1 || Date.now() < _emWatchUntil;
-    if (busy && _activeTab === 'notif') { clearTimeout(_emPoll); _emPoll = setTimeout(loadEmailStatus, 2000); }
+    if (Date.now() < _emWatchUntil && _activeTab === 'notif') { clearTimeout(_emPoll); _emPoll = setTimeout(loadEmailStatus, 2000); }
   }).catch(function() {});
 }
 
@@ -1056,6 +1079,28 @@ function saveEmail() {
     .catch(function() { setMsg('em-msg', 'Request failed', true); });
 }
 
+function importEmailJson(input) {
+  var file = input.files[0];
+  if (!file) return;
+  var reader = new FileReader();
+  reader.onload = function(e) {
+    try {
+      var o = JSON.parse(e.target.result);
+      document.getElementById('em-en').checked    = !!o.enabled;
+      document.getElementById('em-server').value  = o.server || '';
+      document.getElementById('em-port').value    = o.port   || 465;
+      document.getElementById('em-user').value    = o.user   || '';
+      document.getElementById('em-pass').value    = o.pass   || '';
+      document.getElementById('em-from').value    = o.from   || '';
+      document.getElementById('em-to').value      = o.to     || '';
+      setMsg('em-import-msg', 'Loaded — review then Save');
+      setMsg('em-msg', '');
+    } catch(err) { setMsg('em-import-msg', 'Invalid JSON: ' + err.message, true); }
+    input.value = '';
+  };
+  reader.readAsText(file);
+}
+
 function testEmail() {
   var btn = document.getElementById('em-test-btn');
   btn.disabled = true;
@@ -1064,18 +1109,10 @@ function testEmail() {
     .then(function(r) { return r.json(); })
     .then(function(d) {
       setMsg('em-msg', d.ok ? 'Queued — result appears under Last email (up to ~3 min)' : ('Error: ' + (d.err || 'unknown')), !d.ok);
-      if (d.ok) { _emWatchUntil = Date.now() + 240000; loadEmailStatus(); }
+      if (d.ok) { _emWatchUntil = _diagWatchUntil = Date.now() + 240000; loadEmailStatus(); setTimeout(loadDiag, 1000); }
       setTimeout(function() { btn.disabled = false; }, 5000);
     })
     .catch(function() { setMsg('em-msg', 'Request failed', true); btn.disabled = false; });
-}
-
-function runEmailDiag() {
-  document.getElementById('em-diag-btn').disabled = true;
-  setMsg('em-msg', 'Diagnostics queued…');
-  fetch('/api/email/diag', { method: 'POST' })
-    .then(function() { _emWatchUntil = Date.now() + 180000; setTimeout(loadEmailStatus, 1000); })
-    .catch(function() { setMsg('em-msg', 'Request failed', true); document.getElementById('em-diag-btn').disabled = false; });
 }
 
 /* ── Init ───────────────────────────────────────────────────── */

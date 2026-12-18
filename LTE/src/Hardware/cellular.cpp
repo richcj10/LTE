@@ -138,20 +138,39 @@ static bool     _lastSmsOk          = false;
 static char     _lastSmsStatus[96]  = "No result yet";
 static uint32_t _lastSmsAt          = 0;
 static char     _smsErr[96]         = "";      /**< Reason from the last failed smsSend() attempt */
-#define SMS_DIAG_SIZE 1400
-static char     _smsDiag[SMS_DIAG_SIZE] = "";
-static uint8_t  _smsDiagState       = 0;       /**< 0 = never run, 1 = queued/running, 2 = done */
-static uint32_t _smsDiagAt          = 0;
 
-/* Last email result and the email transcript (last send or diagnostics); guarded by _mutex */
+/* Last email result; guarded by _mutex */
 static char     _lastEmailSubj[48]   = "";
 static bool     _lastEmailOk         = false;
 static char     _lastEmailStatus[96] = "No result yet";
 static uint32_t _lastEmailAt         = 0;
-#define EMAIL_LOG_SIZE 1400
-static char     _emailLog[EMAIL_LOG_SIZE] = "";
-static uint8_t  _emailLogState       = 0;      /**< 0 = never run, 1 = queued/running, 2 = done */
-static uint32_t _emailLogAt          = 0;
+
+/* One shared diagnostics output (web Diagnostics card): the last SMS diagnostics, email
+   diagnostics or email send transcript, whichever ran last.  Guarded by _mutex. */
+#define DIAG_SIZE 1400
+static char     _diag[DIAG_SIZE]  = "";
+static char     _diagTitle[40]    = "";
+static uint8_t  _diagState        = 0;       /**< 0 = empty, 1 = queued/running, 2 = done */
+static uint32_t _diagAt           = 0;
+
+/** @brief Mark the shared diagnostics output as running under @p title. */
+static void diagStart(const char* title) {
+  xSemaphoreTake(_mutex, portMAX_DELAY);
+  strlcpy(_diagTitle, title, sizeof(_diagTitle));
+  _diag[0]   = '\0';
+  _diagState = 1;
+  xSemaphoreGive(_mutex);
+}
+
+/** @brief Publish @p text as the shared diagnostics output under @p title. */
+static void diagPublish(const char* title, const char* text) {
+  xSemaphoreTake(_mutex, portMAX_DELAY);
+  strlcpy(_diagTitle, title, sizeof(_diagTitle));
+  strlcpy(_diag, text, sizeof(_diag));
+  _diagState = 2;
+  _diagAt    = millis();
+  xSemaphoreGive(_mutex);
+}
 
 /* Heartbeat schedule (cell task only) */
 static bool     _hbEverSent        = false;  /**< false until the first status message is settled: due at once */
@@ -1156,23 +1175,19 @@ static void runSmsDiag() {
     "AT+CPMS?",    /* message storage / usage */
     "AT+CNUM",     /* own number (often blank on IoT SIMs) */
   };
-  char* out = (char*)malloc(SMS_DIAG_SIZE);
-  if (!out) return;
+  char* out = (char*)malloc(DIAG_SIZE);
+  if (!out) { diagPublish("SMS diagnostics", "(out of memory)"); return; }
   size_t n = 0;
   out[0] = 0;
   for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++) {
     atSend(cmds[i]);
     const int r = atWaitFinal(strncmp(cmds[i], "AT+COPS", 7) == 0 ? 10000 : 4000);  /* COPS? can be slow */
-    const int w = snprintf(out + n, SMS_DIAG_SIZE - n, "%-12s -> %s%s\n", cmds[i], atResp(),
+    const int w = snprintf(out + n, DIAG_SIZE - n, "%-12s -> %s%s\n", cmds[i], atResp(),
                            r == 1 ? "" : (r < 0 ? "  [ERROR]" : "  [TIMEOUT]"));
-    if (w < 0 || (size_t)w >= SMS_DIAG_SIZE - n) { n = SMS_DIAG_SIZE - 1; break; }
+    if (w < 0 || (size_t)w >= DIAG_SIZE - n) { n = DIAG_SIZE - 1; break; }
     n += w;
   }
-  xSemaphoreTake(_mutex, portMAX_DELAY);
-  strlcpy(_smsDiag, out, sizeof(_smsDiag));
-  _smsDiagState = 2;
-  _smsDiagAt    = millis();
-  xSemaphoreGive(_mutex);
+  diagPublish("SMS diagnostics", out);
   free(out);
   Log(NOTIFY, "SMS diag: done\n");
 }
@@ -1201,6 +1216,8 @@ static void runSmsDiag() {
 #define EM_LINK      0   /**< no data bearer / modem not answering (transient) */
 #define EM_DISABLED (-1) /**< email off or not configured (settled) */
 #define EM_SETUP    (-2) /**< modem rejected a setup command (settled: will not self-heal) */
+
+#define EMAIL_LOG_SIZE DIAG_SIZE
 
 /** @brief Growing text transcript of one email run (heap buffer, EMAIL_LOG_SIZE). */
 struct EmLog {
@@ -1244,13 +1261,9 @@ static int emCmd(EmLog& L, const char* cmd, const char* shown, uint32_t timeoutM
   return r;
 }
 
-/** @brief Copy the transcript to the shared report (web page) and free it. */
-static void emLogPublish(EmLog& L) {
-  xSemaphoreTake(_mutex, portMAX_DELAY);
-  strlcpy(_emailLog, L.buf ? L.buf : "(out of memory)", sizeof(_emailLog));
-  _emailLogState = 2;
-  _emailLogAt    = millis();
-  xSemaphoreGive(_mutex);
+/** @brief Copy the transcript to the shared diagnostics output (web page) and free it. */
+static void emLogPublish(EmLog& L, const char* title) {
+  diagPublish(title, L.buf ? L.buf : "(out of memory)");
   free(L.buf);
   L.buf = nullptr;
   L.n   = 0;
@@ -1268,6 +1281,22 @@ static void emQuote(const char* in, char* out, size_t len) {
   for (size_t i = 0; in && in[i] && j < len - 1; i++) {
     const unsigned char c = (unsigned char)in[i];
     out[j++] = (c == '"') ? '\'' : (c < 0x20 ? ' ' : (c > 0x7E ? '?' : (char)c));
+  }
+  out[j] = '\0';
+}
+
+/**
+ * @brief Make a From display name that needs no quoting in the mail header.
+ *
+ * The modem writes the name unquoted ("From: name <addr>"), so a ':' (as in a MAC-based
+ * device name) makes the header invalid; Gmail then repairs it after DKIM-signing and the
+ * recipient rejects the mail (550 5.7.30).  Keeps letters, digits, space, '-', '_', '.'.
+ */
+static void emDisplayName(const char* in, char* out, size_t len) {
+  size_t j = 0;
+  for (size_t i = 0; in && in[i] && j < len - 1; i++) {
+    const char c = in[i];
+    out[j++] = (isalnum((unsigned char)c) || c == ' ' || c == '-' || c == '_' || c == '.') ? c : '-';
   }
   out[j] = '\0';
 }
@@ -1327,7 +1356,7 @@ static int smtpSendOnce(EmLog& L, const char* subject, const char* body) {
   emQuote(GetEmailPass().c_str(),   pass,   sizeof(pass));
   emQuote(GetEmailFrom().c_str(),   from,   sizeof(from));
   emQuote(GetEmailTo().c_str(),     to,     sizeof(to));
-  emQuote(_deviceName,              name,   sizeof(name));
+  emDisplayName(_deviceName,        name,   sizeof(name));
   emQuote(subject,                  subj,   sizeof(subj));
   const unsigned port = GetEmailPort();
   const int sslType = (port == 587) ? 2 : (port == 25 ? 0 : 1);  /* 2 = STARTTLS, 1 = SSL, 0 = none */
@@ -1364,20 +1393,21 @@ static int smtpSendOnce(EmLog& L, const char* subject, const char* body) {
   snprintf(cmd, sizeof(cmd), "AT+SMTPSUB=\"%s\"", subj);
   if (emCmd(L, cmd, nullptr, 3000) != 1) return EM_SETUP;
 
-  /* Body: the message (ASCII), then a short signature line. */
-  /* Line breaks: every break is sent as CR LF, but the modem counts a CR LF pair as ONE
-     body byte (seen on hardware: 90 bytes with 4 breaks -> it finished at 86). So the
-     declared <length> is the byte count minus the number of breaks. */
+  /* Body: the message (ASCII) and a short signature, on ONE line.  The modem counts a
+     CR LF pair as one body byte (seen on hardware: 90 bytes with 4 breaks -> it finished
+     at 86), so it most likely stores bare line ends; Gmail normalises those after
+     DKIM-signing and the recipient rejects the mail (550 5.7.30).  With no breaks there
+     is nothing to normalise.  The break-counting below stays for safety (breaks = 0). */
   char plain[128], text[256];
   size_t k = 0;
   for (size_t i = 0; body && body[i] && k < sizeof(plain) - 1; i++) {
     const unsigned char c = (unsigned char)body[i];
-    if (c == '\r') continue;                       /* breaks are rebuilt as CR LF below */
-    plain[k++] = (c == '\n' || c == '\t' || (c >= 0x20 && c <= 0x7E)) ? (char)c : '?';
+    if (c == '\r') continue;
+    plain[k++] = (c == '\n' || c == '\t') ? ' ' : ((c >= 0x20 && c <= 0x7E) ? (char)c : '?');
   }
   plain[k] = '\0';
   char draft[200];
-  snprintf(draft, sizeof(draft), "%s\n\n-- \nSent by %s over LTE\n", plain, name);
+  snprintf(draft, sizeof(draft), "%s -- Sent by %s over LTE", plain, name);
   size_t blen = 0, breaks = 0;
   for (size_t i = 0; draft[i] && blen < sizeof(text) - 2; i++) {
     if (draft[i] == '\n') { text[blen++] = '\r'; text[blen++] = '\n'; breaks++; }
@@ -1459,6 +1489,7 @@ static int doEmailSend(const char* subject, const char* body) {
   EmLog L;
   L.buf = (char*)malloc(EMAIL_LOG_SIZE);
   if (L.buf) L.buf[0] = '\0';
+  diagStart("Email send");
 
   if (!GetEmailEnabled()) {
     code = EM_DISABLED;
@@ -1500,7 +1531,7 @@ static int doEmailSend(const char* subject, const char* body) {
   _lastEmailOk = ok;
   _lastEmailAt = millis();
   xSemaphoreGive(_mutex);
-  emLogPublish(L);
+  emLogPublish(L, "Email send");
   return code;
 }
 
@@ -1532,7 +1563,7 @@ static void runEmailDiag() {
   emLogText(L, "Email diagnostics (syntax queries, nothing is sent)\n");
   for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++)
     emCmd(L, cmds[i], nullptr, 4000);
-  emLogPublish(L);
+  emLogPublish(L, "Email diagnostics");
   Log(NOTIFY, "MAIL diag: done\n");
 }
 
@@ -2301,13 +2332,12 @@ bool SendTextMsgTagged(const char* number, const char* message, uint16_t tag) {
   return enqueueJob(JOB_SMS, number, message, "SMS", tag);
 }
 
-/** @brief Queue the SMS diagnostic (wakes the modem if needed).  Result via CellSmsDiag(). */
+/** @brief Queue the SMS diagnostic (wakes the modem if needed).  Result via CellDiag(). */
 bool CellSmsDiagRequest() {
-  if (!enqueueJob(JOB_SMSDIAG, "SMS diag", "", "SMSDIAG")) return false;
-  xSemaphoreTake(_mutex, portMAX_DELAY);
-  _smsDiagState = 1;
-  xSemaphoreGive(_mutex);
-  return true;
+  diagStart("SMS diagnostics");  /* before queuing, so a fast run cannot be overwritten */
+  if (enqueueJob(JOB_SMSDIAG, "SMS diag", "", "SMSDIAG")) return true;
+  diagPublish("SMS diagnostics", "Not run: the job queue is full.\n");
+  return false;
 }
 
 /** @brief Queue an email to the configured recipient (non-blocking).  Wakes the modem if sleeping. */
@@ -2320,21 +2350,33 @@ bool EmailTagged(const char* subject, const char* body, uint16_t tag) {
   return enqueueJob(JOB_EMAIL, subject, body, "MAIL", tag);
 }
 
-/** @brief Queue the email diagnostic (wakes the modem if needed).  Result via CellEmailLog(). */
+/** @brief Queue the email diagnostic (wakes the modem if needed).  Result via CellDiag(). */
 bool CellEmailDiagRequest() {
-  if (!enqueueJob(JOB_EMAILDIAG, "Email diag", "", "MAILDIAG")) return false;
-  xSemaphoreTake(_mutex, portMAX_DELAY);
-  _emailLogState = 1;
-  xSemaphoreGive(_mutex);
-  return true;
+  diagStart("Email diagnostics");  /* before queuing, so a fast run cannot be overwritten */
+  if (enqueueJob(JOB_EMAILDIAG, "Email diag", "", "MAILDIAG")) return true;
+  diagPublish("Email diagnostics", "Not run: the job queue is full.\n");
+  return false;
 }
 
-/** @brief Copy the email transcript: last send or diagnostics (state 0 never run, 1 pending, 2 done). */
-void CellEmailLog(char* out, size_t len, uint8_t* state, uint32_t* ageMs) {
+/** @brief Copy the shared diagnostics output (state 0 empty, 1 running, 2 done). */
+void CellDiag(char* out, size_t len, char* titleOut, size_t titleLen, uint8_t* state, uint32_t* ageMs) {
   xSemaphoreTake(_mutex, portMAX_DELAY);
-  strlcpy(out, _emailLog, len);
-  *state = _emailLogState;
-  *ageMs = _emailLogAt ? millis() - _emailLogAt : 0;
+  strlcpy(out, _diag, len);
+  strlcpy(titleOut, _diagTitle, titleLen);
+  *state = _diagState;
+  *ageMs = _diagAt ? millis() - _diagAt : 0;
+  xSemaphoreGive(_mutex);
+}
+
+/** @brief Clear the shared diagnostics output.  A run in progress still publishes when it ends. */
+void CellDiagClear() {
+  xSemaphoreTake(_mutex, portMAX_DELAY);
+  if (_diagState != 1) {
+    _diag[0]      = '\0';
+    _diagTitle[0] = '\0';
+    _diagState    = 0;
+    _diagAt       = 0;
+  }
   xSemaphoreGive(_mutex);
 }
 
@@ -2346,15 +2388,6 @@ void CellLastEmail(char* subjOut, size_t subjLen, bool* okOut, char* statusOut, 
   strlcpy(statusOut, _lastEmailStatus, statusLen);
   *okOut = _lastEmailOk;
   *ageMs = _lastEmailAt ? millis() - _lastEmailAt : 0;
-  xSemaphoreGive(_mutex);
-}
-
-/** @brief Copy the SMS diagnostic report (state 0 never run, 1 pending, 2 done; age in ms). */
-void CellSmsDiag(char* out, size_t len, uint8_t* state, uint32_t* ageMs) {
-  xSemaphoreTake(_mutex, portMAX_DELAY);
-  strlcpy(out, _smsDiag, len);
-  *state = _smsDiagState;
-  *ageMs = _smsDiagAt ? millis() - _smsDiagAt : 0;
   xSemaphoreGive(_mutex);
 }
 
